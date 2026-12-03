@@ -1,19 +1,19 @@
 # rusty_alloc-api
 
 The safe Rust surface over [`rusty_alloc`](https://crates.io/crates/rusty_alloc),
-a pure-Rust remake of mimalloc that measures at-or-below mimalloc on
-instructions retired for real programs (lua 0.96x, perl 0.99x, sqlite 0.995x) and
-below jemalloc across the board (lua 0.83x, perl 0.89x, sqlite 0.98x), while
-detecting double frees that upstream silently accepts and carrying no data race
-on its free path.
+a pure-Rust remake of mimalloc that measures at or below mimalloc on
+instructions retired for real programs (lua 0.96×, perl 0.99×, sqlite 0.995×)
+and below jemalloc across the board (lua 0.83×, perl 0.89×, sqlite 0.98×),
+while detecting double frees that upstream silently accepts and carrying no
+data race on its free path.
 
-**Status: `1.0.0` — the API is frozen.** See the
+**Current release: `2.7.0`.** The API is stable and follows semver. See the
 [`rusty_alloc`](https://crates.io/crates/rusty_alloc) crate page for the
 performance evidence and its scope (instruction counts, not wall-clock).
 
-> **Upgrade from 0.3.x or earlier — mandatory.** 0.4.0 fixed three
-> platform-independent use-after-frees; treat 0.3.2 and earlier as unsound on
-> every target.
+> **Upgrade from 2.5.0 or earlier.** 2.6.0 fixed two soundness bugs: a
+> destroyable heap could unmap a dead thread's live blocks, and `Heap::alloc`
+> could return misaligned blocks on 32-bit targets.
 
 ## What it gives you
 
@@ -60,6 +60,14 @@ Rust 1.100 accepts an allocator in `Vec` and `Box`; the other collections
 have not been stabilised with one yet. A collection in a heap stays on the
 heap's thread (`Vec<T, &Heap>` is not `Send`), and it is a different type
 from a plain `Vec<T>`.
+
+Both trait routes cost less than the global one. On a `Vec`-growth workload
+(whole-program instructions per 20,000 steps, Rust 1.100), the same work
+measures 50,365,884 through `#[global_allocator]`, **49,856,136** through
+`Vec::new_in(RustyAlloc)` and **49,687,570** in a `Heap`. On x86-64 Linux
+release builds, where no panic is reachable from an allocation, the trait
+methods run without an abort-on-unwind guard; everywhere else the guard keeps
+the trait's no-unwind contract.
 
 ## Features
 

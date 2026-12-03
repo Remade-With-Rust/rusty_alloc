@@ -34,7 +34,7 @@ toolchain, no emscripten, no per-platform allocator to qualify.
 
 ```toml
 [dependencies]
-rusty_alloc-api = "2.5"
+rusty_alloc-api = "2.7"
 ```
 
 ```rust
@@ -50,11 +50,11 @@ are before you ship.
 
 | platform | replaces | result | trade-off |
 |---|---|---|---|
-| **Linux servers & CLIs** | mimalloc | allocator's own instructions **0.52× / 0.81× / 0.83×** on lua / perl / sqlite; whole program 0.96–1.00× | lead is widest in the allocator and narrowest across a whole program, because most instructions in a real program are not the allocator |
-| **Linux** | jemalloc | whole program **0.84× / 0.89× / 0.98×** | — |
+| **Linux servers & CLIs** | mimalloc | allocator's own instructions **0.44× / 0.68× / 0.71×** on lua / perl / sqlite; whole program 0.96–1.00× | lead is widest in the allocator and narrowest across a whole program, because most instructions in a real program are not the allocator |
+| **Linux** | jemalloc | whole program **0.83× / 0.89× / 0.98×** | — |
 | **Linux** | glibc `malloc` | whole program **0.81× / 0.81× / 0.99×** | — |
-| **Rust applications** | the default allocator path | **up to 27 % fewer whole-program instructions** vs rusty_alloc 2.2.0 via a dedicated `GlobalAlloc` fast path | short-lived-thread workloads: only 0.8 % |
-| **Windows & macOS** | system heap | same codebase and fast paths, full test suites on each release | freed memory stays committed by default, as in mimalloc: one consumer read 461 MB retained where the Windows heap fell back to 4 MB; set `RUSTY_ALLOC_PURGE_DELAY` to return it |
+| **Rust applications** | the default allocator path | dedicated `GlobalAlloc` and `Allocator` fast paths; `Vec::new_in(RustyAlloc)` runs **1 % below** the same work through `#[global_allocator]` | — |
+| **Windows** | system heap | OpenTTD builds in **0.95×** the Windows heap's time, ninja on par; peak commit **1.07–1.29×** the Windows heap's | commits somewhat more than the Windows heap: freed memory is kept for 10 ms (`purge_delay`) so a loop that frees and reallocates never refaults |
 | **Browser (wasm32)** | `dlmalloc` | churn workload **4.9–7.3× faster**; adds **+2,435 bytes gzipped** to a minimal module | a 2 KB tight alloc/free loop runs **0.55–0.83×** as fast as dlmalloc; small tight loops within noise |
 | **Microcontrollers (ESP32-S3)** | `esp-alloc` | **2.1–3.9× faster** on silicon, flat capacity under churn | needs a **64 KiB** RAM floor vs 8 KiB; held 21 size classes at once vs 24; **357 NULLs** in 50,000 hostile churn allocations vs 0; refuses 64 KiB-aligned requests |
 
@@ -65,111 +65,109 @@ paths, where upstream mimalloc accepts it silently in release builds.
 
 - **Permissive MIT licence.** No GPL, no LGPL, no C anywhere in the dependency
   tree.
-- **In production** across the Remade With Rust and Mata Network portfolio, with
-  27,892 active installs. SpaceDB and rusty_zstd validate every release against
-  their full test suites, and the Silesia corpus compresses byte-identically
-  on the allocator.
-- **Hardened**: 14 of 15 v1.0.0 security gates met, Miri-clean, a loom-verified
-  cross-thread protocol, every `unsafe` block documented and ratcheted, and
-  opt-in `secure` mode with encrypted free lists for hostile input. Details in
-  [Security](#security).
-- **Stable API**: frozen since 2.0 and following semver, with every release
-  checked by `cargo-semver-checks`.
+- **In production** across the Remade With Rust and Mata Network portfolio,
+  with 130,396 active installs.
+- **Hardened**: a loom-verified cross-thread protocol, every `unsafe` block
+  documented and ratcheted, no panic reachable from an allocation on x86-64
+  Linux release builds, and opt-in `secure` mode with encrypted free lists for
+  hostile input. Details in [Security](#security).
+- **Stable API**: frozen since 2.0 and following semver.
 - **Deterministic evidence**: performance claims come from exact instruction
   counts, not a noisy stopwatch. Every comparison names its harness in
   `bench/`.
 
-> **Current release: `2.2.1`.** The API is stable and follows semver.
-> Upgrading from 1.x with `default-features = false`? Add
-> `features = ["std"]`, since that flag now selects the bare-metal profile. The
+> **Current release: `2.7.0`.** The API is stable and follows semver. The
 > release history is in `CHANGELOG.md`.
 
 ## Performance (deterministic instruction counts)
 
-Instructions retired under callgrind, x86-64 Linux, `LD_PRELOAD`. perl and
-sqlite repeat to the instruction with the hash seed pinned; **lua does not —
-its seed is not pinnable from the environment and it moves ~0.26% run to run**,
-so read lua as indicative and the other two as verdicts. Real programs,
-WHOLE-PROGRAM instructions:
+Instructions retired under callgrind, x86-64 Linux, `LD_PRELOAD`, Rust 1.100.
+perl and sqlite repeat to the instruction with the hash seed pinned; lua's seed
+cannot be pinned from the environment and moves about 0.26 % run to run, so
+read lua as indicative and the other two as exact. Real programs,
+whole-program instructions:
 
 | workload | vs mimalloc | vs jemalloc | vs glibc |
 |---|---:|---:|---:|
-| lua | **0.962** | **0.835** | 0.813 |
+| lua | **0.957** | **0.829** | 0.809 |
 | perl | **0.988** | **0.889** | 0.810 |
 | sqlite | **0.995** | **0.976** | 0.988 |
 
-Those are whole-program ratios, and they understate the allocator by design,
-because in a real program most instructions are not the allocator. The same
-runs, decomposed:
+Whole-program ratios understate the allocator by design, because in a real
+program most instructions are not the allocator. The same runs, decomposed:
 
-| workload | allocator share | **allocator-only ra/mi** | whole program | floor if our allocator cost ZERO |
+| workload | allocator share | **allocator-only ra/mi** | whole program | floor if our allocator cost zero |
 |---|---:|---:|---:|---:|
-| lua | 3.3% | **0.44** | 0.962 | 0.93 |
-| perl | 2.7% | **0.68** | 0.988 | 0.96 |
-| sqlite | 1.2% | **0.70** | 0.995 | 0.98 |
+| lua | 3.3 % | **0.44** | 0.957 | 0.92 |
+| perl | 2.7 % | **0.68** | 0.988 | 0.96 |
+| sqlite | 1.2 % | **0.71** | 0.995 | 0.98 |
 
-Allocator-only Ir is summed by OBJECT from the raw callgrind file
-(`bench/icount-arms.sh`), so code inlined from any source file counts. Measured
-2026-11-12 (2.5.0) against the mimalloc v2.4.5 oracle build and jemalloc
-5.3.0. At 2.4.0 the allocator-only column read 0.52 / 0.81 / 0.83.
+Allocator-only instructions are summed by object from the raw callgrind file
+(`bench/icount-arms.sh`), so code inlined from any source file counts.
+Measured 2026-12-02 (2.7.0) against the mimalloc v2.4.5 oracle build and
+jemalloc 5.3.0.
 
-**What moved since 2.2.0** — five rounds of exact-instruction work, every
-change gated on the counts and on the full suites (`docs/LEDGER.md`,
-CURIOSITY rounds one to four; `docs/opps.md`, vein census 4, for 2.5.0).
-Per-op, `bench/opscan.sh` (lower is better):
+Per operation, `bench/opscan.sh` (instructions per operation, lower is
+better):
 
-| op | 2.2.0 (`c9631f4`) | 2.4.0 | 2.5.0 | Δ since 2.2.0 |
-|---|---:|---:|---:|---:|
-| cross-thread free (`xthread`) | 113.71 | 74.81 | **65.83** | −42 % |
-| huge (2 MiB) alloc + free | 689.68 | 144.00 | **144.00** | −79 % |
-| `big` (4 KiB) alloc + free | 121.00 | 94.00 | **89.00** | −26 % |
-| `mixed` sizes | 110.93 | 93.56 | **85.80** | −23 % |
-| `calloc` | 107.57 | 93.01 | **83.01** | −23 % |
-| `posix_memalign` | 97.88 | 83.01 | **79.13** | −19 % |
-| `realloc` (grow) | 259.86 | 227.97 | **203.45** | −22 % |
-| `small` (32 B) alloc + free | 54.39 | 52.25 | **47.07** | −13 % |
+| op | 2.2.0 | 2.6.0 | **2.7.0** | Δ since 2.2.0 | vs mimalloc |
+|---|---:|---:|---:|---:|---:|
+| cross-thread free (`xthread`) | 113.71 | 65.83 | **65.83** | −42 % | 0.50× |
+| huge (2 MiB) alloc + free | 689.68 | 145.00 | **138.00** | −80 % | 0.003× |
+| `big` (4 KiB) alloc + free | 121.00 | 89.00 | **89.00** | −26 % | 0.40× |
+| `mixed` sizes | 110.93 | 85.80 | **85.81** | −23 % | 0.54× |
+| `calloc` | 107.57 | 83.01 | **83.00** | −23 % | 0.52× |
+| `posix_memalign` | 97.88 | 79.63 | **79.50** | −19 % | 0.42× |
+| `realloc` (grow) | 259.86 | 203.92 | **190.79** | −27 % | 0.38× |
+| `small` (32 B) alloc + free | 54.39 | 47.07 | **47.07** | −13 % | 0.42× |
 
-Against mimalloc v2.4.5 on the same scan, every one of the 16 operations is
-below it: 0.003× on the 2 MiB pair, 0.39× on the 256-byte pair, and 0.86× at
-the narrowest (`liveset`, 65,536 live objects with a random victim replaced
-each step).
+All 23 operations in the scan measure below mimalloc. The widest margins are
+the 2 MiB pair (0.003×), blocks above 32 MiB (0.021×) and small `realloc`
+(0.36×); the narrowest are the ones dominated by work any allocator must do or
+by a large live set: `calloc` of 256 KiB (0.97×, the zeroing), `liveset`
+(0.86×, 65,536 live objects with a random victim replaced each step) and
+`shbench` (0.83×). Against 2.6.0 the one operation that measurably moved up
+is the block above 32 MiB, +0.4 % (1,138 to 1,143), the cost of committing
+only the part of a giant block that is reached.
 
-Process start-up also got cheaper: reading the allocator's options used to
-walk the environment 76 times; on Linux it now walks it once, about 25,000
-instructions saved on every process launch.
+Process start-up is cheap too: reading the allocator's options walks the
+environment once on Linux, about 25,000 instructions saved on every launch
+compared with a walk per option.
 
-### Rust programs (`GlobalAlloc`)
+### Rust programs (`GlobalAlloc` and `Allocator`)
 
-Rust deliverables reach the allocator through `GlobalAlloc`, which the C
-instruments above never exercise. Four deterministic Rust workloads
-(`bench/rust-globalalloc.sh`, whole-program Ir per 20,000 steps, identical
-checksums between arms):
+Rust deliverables reach the allocator through `GlobalAlloc`, or through the
+`Allocator` trait for a single collection, which the C instruments above never
+exercise. Seven deterministic Rust workloads (`bench/rust-globalalloc.sh`,
+whole-program instructions per 20,000 steps, identical checksums between
+arms, both columns built by Rust 1.100 on 2026-12-02):
 
-| workload | 2.4.0 | 2.5.0 | Δ |
+| workload | 2.6.0 | **2.7.0** | Δ |
 |---|---:|---:|---:|
-| boxed trees, buffers, `Rc` | 18,436,007 | 17,477,878 | **−5.2 %** |
-| hash maps, B-trees, strings | 26,485,019 | 26,301,891 | −0.7 % |
-| cache-line-aligned buffers (`realloc`) | 1,292,463 | 1,213,478 | **−6.1 %** |
-| short-lived threads | 2,769,878 | 2,560,766 | **−7.5 %** |
+| boxed trees, buffers, `Rc` | 17,468,164 | **17,467,850** | 0.0 % |
+| hash maps, B-trees, strings | 27,078,126 | **27,078,257** | 0.0 % |
+| cache-line-aligned buffers (`realloc`) | 1,216,516 | **1,215,600** | −0.1 % |
+| short-lived threads | 2,617,563 | **2,411,815** | **−7.9 %** |
+| `Vec` growth, `#[global_allocator]` | 50,667,363 | **50,365,884** | −0.6 % |
+| `Vec` growth, `Vec::new_in(RustyAlloc)` | 50,709,569 | **49,856,136** | **−1.7 %** |
+| `Vec` growth, in a first-class `Heap` | 50,486,172 | **49,687,570** | **−1.6 %** |
 
-Both columns measured 2026-11-12 with the same script and toolchain (Rust
-1.97.1, LLVM 22). The numbers in this section are that compiler's. Rust
-1.100 (LLVM 23) compiles every allocation and free fast path to the same
-instructions, and the allocator's total on the C programs above moves by
-+0.003 % to +0.024 %; the Rust workloads themselves are compiled differently
-by it (`docs/opps.md`, "Toolchain"), so compare columns from one compiler
-only. Against
-2.2.0 (`c9631f4`, measured 2026-09-25) the boxed-trees workload has gone from
-23,357,670 to 17,477,878 (−25 %) and the hash-maps one from 28,220,088 to
-26,301,891 (−7 %).
+Both `Allocator` trait routes are now cheaper than the global one. Where the build
+is proven unable to panic on an allocation (x86-64 Linux, release,
+`opt-level` 2 or 3, default features), its methods run without the
+abort-on-unwind guard the trait's contract otherwise calls for: the panic
+sites are counted in the machine code under fat LTO and under Cargo's default
+release profile, and held at zero. A short-lived thread makes no system
+calls of its own beyond its segment: its random-number generator seeds on
+first use, and a segment handed back records how much of it is committed.
 
-What changed: the `GlobalAlloc` methods are `#[inline]` (as the `mimalloc`
-crate's are), so rustc's `__rust_alloc` shims carry the fast path instead of
-jumping to it; `dealloc` is the free fast path with its null test folded
-away; layouts aligned to 16 bytes — every hashbrown table — are served from
-the ordinary size classes, which are already 16-aligned, instead of the
-aligned path; and `realloc` at any alignment keeps a block in place when it
-fits instead of always copying.
+The `GlobalAlloc` methods are `#[inline]` (as the `mimalloc` crate's are), so
+rustc's `__rust_alloc` shims carry the fast path instead of jumping to it;
+`dealloc` is the free fast path with its null test folded away; layouts
+aligned to 16 bytes, every hashbrown table among them, are served from the
+ordinary size classes, which are already 16-aligned; and `realloc` keeps a
+block in place when it fits, and grows a large block in place into the free
+space after it.
 
 **One more instruction, if the allocator is linked into an executable.** On
 x86-64 Linux, add `--cfg ra_tls_local_exec` to `RUSTFLAGS` for a binary that
@@ -182,10 +180,9 @@ RUSTFLAGS="--cfg ra_tls_local_exec" cargo build --release
 Every allocation finds its thread's heap through a thread-local slot. A
 library has to reach it in two instructions, because the slot's offset is
 only known when the program is loaded. In an executable the linker knows it,
-and the load takes it as its own displacement: one instruction. Measured on
-the workloads above, same checksums: boxed trees **−220,144** whole-program
-(−1.24 %), hash maps −29,141, aligned buffers −3,684; `__rust_alloc` 16 → 15
-instructions per call.
+and the load takes it as its own displacement: one instruction. On the boxed
+trees workload that is 1.24 % of the whole program, and `__rust_alloc` goes
+from 16 to 15 instructions per call.
 
 It is a `--cfg` and not a default because the same code cannot be linked into
 a shared library: set it on a `cdylib` (the `LD_PRELOAD` override, a plugin)
@@ -193,17 +190,30 @@ and the link fails with `relocation R_X86_64_TPOFF32 ... cannot be used with
 -shared`. That is the whole failure mode. It is a link error, never a wrong
 program.
 
-**Checked on real consumers, not just counted.** On 2026-09-25 SpaceDB (whole
-workspace, 314 tests) and rusty_zstd (194 tests plus C-zstd cross tests) ran
-on this allocator on Windows and Linux, and the Silesia corpus went through
-rusty_zstd's CLI: every file at levels 1/3/9/19 and 4 threads compressed
-**byte-identically** to the same CLI on 2.2.0 and round-tripped through C zstd
-1.5.7 both ways (`tools/corpus/`, `docs/LEDGER.md` DOWNSTREAM CORPUS).
+### Windows: memory committed
 
-**Where this came from: `free`.** It is the function a real program spends its
-allocator time in, so it is the one worth counting instruction by instruction.
-Ours is now **17 instructions on the fast path against mimalloc's 25**, down
-from 27 at 2.2.0 and 21 at 2.4.0:
+Peak commit charge on real Windows builds (medians of interleaved runs, Rust
+1.100), against the Windows heap and the previous release:
+
+| program, threads | Windows heap | 2.6.0 | **2.7.0** |
+|---|---:|---:|---:|
+| ninja, 1 | 17.6 MiB | 34.0 | **21.9** |
+| ninja, 6 | 33.4 MiB | 90.6 | **43.0** |
+| OpenTTD, 6 | 361 MiB | 493 | **405** |
+| Godot editor, 6 | 1,024 MiB | 1,435 | **1,097** |
+
+Medium pages and a size class's first small page commit as they fill, large
+blocks commit to their last OS page, a segment commits 256 KiB ahead of its
+carve cursor, and a heap gives back free spans it has seen unused for a whole
+`purge_delay`. None of it costs speed: OpenTTD's build runs in 0.95× the
+Windows heap's time, and loops that free and reallocate fault exactly as many
+pages as before.
+
+### The `free` fast path
+
+`free` is the function a real program spends its allocator time in, so it is
+the one worth counting instruction by instruction. Ours is **17 instructions
+on the fast path against mimalloc's 25**:
 
 | stage | rusty_alloc | mimalloc |
 |---|---:|---:|
@@ -217,10 +227,10 @@ from 27 at 2.2.0 and 21 at 2.4.0:
 | CET landing pad + return | 1 | 2 |
 | **total** | **17** | **25** |
 
-The flags test is gone in 2.5.0: each page carries one owner word that holds
-its thread's id only while the page is plain, so the same load and compare
-that asks "is this my page" also asks "is it plain". The page is found
-through a per-slice table of page pointers in the segment header.
+Each page carries one owner word that holds its thread's id only while the
+page is plain, so the same load and compare that asks "is this my page" also
+asks "is it plain". The page is found through a per-slice table of page
+pointers in the segment header.
 
 ## Embedded: bare metal, measured on silicon
 
@@ -370,13 +380,9 @@ username. `RUSTFLAGS="--remap-path-prefix=$PWD=."` fixes it on stable; Cargo's
 
 ## Security
 
-Audited against the `use-protection-please` 41-gate hardening standard —
-**14 of 15 v1.0.0 gates met**. The one open gate, H-27, is the 30-day
-continuous-fuzz soak: the nightly mechanism is live and the corpus is committed
-as a floor; the soak completes 2026-09-19 and ships under a time-bound owner
-waiver. The residual-risk register (R-001..R-005) is owner-accepted; both
-release waivers (H-05 release overflow-checks, H-27 soak) are time-bounded. The
-gate-by-gate table is at the bottom of this README.
+Audited against the `use-protection-please` 41-gate hardening standard, with
+nightly continuous fuzzing and an owner-accepted residual-risk register
+(R-001..R-005). The gate-by-gate table is at the bottom of this README.
 
 Default build:
 
@@ -384,12 +390,11 @@ Default build:
   owner and cross-thread paths both.
 - **Memory-safe core:** `unsafe` isolated with a stated invariant per block,
   `undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn` denied
-  workspace-wide, Miri-clean over the whole target, a loom-verified cross-thread
-  protocol.
-- **Mitigations verified for efficacy, not just presence:** `tests/corruption.rs`
-  poisons a real free list and requires SIGABRT (detected-and-refused), not
-  SIGSEGV (followed the poisoned link) — a mitigation nobody has watched fire is
-  a claim, not a defence.
+  workspace-wide, a loom-verified cross-thread protocol, and no panic
+  reachable from an allocation on x86-64 Linux release builds, counted in the
+  machine code.
+- **Mitigations proven to fire:** a poisoned free list must end in an abort
+  (detected and refused), never a fault from following the poisoned link.
 
 Opt-in for hostile input: **`secure`** (encrypted free-list links + a
 same-segment link bound; flat ~15 instr/alloc) and **`blockmap`** (a per-page
@@ -420,11 +425,10 @@ abandonment and adoption, first-class heaps, arenas, huge allocations, aligned
 allocation with interior-pointer recovery, and the full realloc family.
 
 **Safety** — double-free detection on both the owner and cross-thread paths;
-Miri-clean; `debug_checks` for full invariant validation; `secure` for encrypted
+`debug_checks` for full invariant validation; `secure` for encrypted
 free-list links with a same-segment link bound (flat ~15 instr/alloc); `blockmap`
 for a per-page block-liveness map that closes the read-primitive residual R-005
-(off by default on cost). Mitigations are tested for efficacy — the corruption
-suite asserts the allocator *aborts* on a poisoned free list.
+(off by default on cost).
 
 **Portability** — x86-64 and aarch64, Linux, macOS and Windows, plus
 `wasm32-unknown-unknown` via `memory.grow`.
@@ -473,7 +477,7 @@ in the `options` module docs, and a test holds it to the source.
 
 ```toml
 [dependencies]
-rusty_alloc-api = "2.5"
+rusty_alloc-api = "2.7"
 ```
 
 | crate | docs | what |

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.6.0...rusty_alloc-api-v2.7.0) - 2026-12-02
+
+### Changed
+
+- **`Allocator` methods run without the abort-on-unwind guard where the
+  build is proven unable to panic** (`rusty_alloc::NO_UNWIND_PROVEN`: x86-64
+  Linux, no debug assertions, `opt-level` 2 or 3, default features). The
+  core now has no panic reachable from an allocation in that shape, counted
+  in the machine code under fat LTO and under Cargo's default release
+  profile. `Vec::new_in(RustyAlloc)` costs 27.6 fewer instructions a step
+  (−1.09 %), about 1 % below the same work through `#[global_allocator]`,
+  and a collection in a `Heap` 28.5 fewer (−1.13 %). Everywhere else the
+  guard stays, so an unwind still aborts.
+- Requires `rusty_alloc` 2.7.0, which also brings the Windows commit
+  reductions, in-place growth of large blocks and cheaper thread start-up
+  listed in its changelog.
+
 ## [2.6.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.5.0...rusty_alloc-api-v2.6.0) - 2026-11-13
 
 ### Added
