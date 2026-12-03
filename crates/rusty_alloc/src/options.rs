@@ -17,7 +17,7 @@
 //! |---|---|
 //! | `show_errors` (0) | print error codes to stderr when no error hook is registered |
 //! | `purge_decommits` (5) | purge by decommit (on) or by reset (off) |
-//! | `purge_delay` (15) | milliseconds a freed span of at least `MEDIUM_PAGE_SLICES` slices, or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
+//! | `purge_delay` (15) | milliseconds a freed span of at least two slices (128 KiB), or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
 //! | `arena_reserve` (23) | size of the arena reservation (KiB) |
 //! | `disallow_arena_alloc` (27) | never place segments in the arena |
 //! | `guarded_min` / `guarded_max` (30, 31) | size bounds for guard-page sampling |
@@ -568,7 +568,7 @@ mod env {
             // SAFETY: each non-null entry points at a NUL-terminated value.
             let got =
                 unsafe { copy_value(rusty[i], &mut val).or_else(|| copy_value(mi[i], &mut val)) };
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
+            if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
                 VALUES[i].store(v, Ordering::Release);
             }
         }
@@ -640,7 +640,7 @@ mod env {
                 let n = build_key(&mut key, b"MIMALLOC_", name);
                 lookup(&key[..n], &mut val)
             });
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
+            if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
                 VALUES[i].store(v, Ordering::Release);
             }
         }
@@ -947,19 +947,19 @@ pub fn out_fmt(msg: &str) {
         // of wasm that this one interpolation of an ALREADY-`&str` argument
         // pulled into every build. Bytes to a writer need none of it.
         #[cfg(feature = "std")]
-        {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(msg.as_bytes());
-        }
+        write_stderr(msg.as_bytes());
         return;
     }
     // A hook that calls `out_fmt` again recurses until the stack dies
     // (OH-rusty_alloc-24).
-    if IN_OUTPUT.with(|c| c.get()) {
+    // `try_with`: `with` panics once the thread's locals are gone, and a hook
+    // may be called that late; there the call is dropped.
+    if IN_OUTPUT.try_with(|c| c.replace(true)).unwrap_or(true) {
         return;
     }
-    IN_OUTPUT.with(|c| c.set(true));
-    let _clear = HookExit(|| IN_OUTPUT.with(|c| c.set(false)));
+    let _clear = HookExit(|| {
+        let _ = IN_OUTPUT.try_with(|c| c.set(false));
+    });
     // NUL-terminate on the stack for the C hook (bounded copy).
     let bytes = msg.as_bytes();
     let mut buf = [0u8; 512];
@@ -971,6 +971,42 @@ pub fn out_fmt(msg: &str) {
         let fun: OutputFun = core::mem::transmute::<*mut c_void, OutputFun>(f);
         fun(buf.as_ptr().cast(), a);
     }
+}
+
+/// `bytes` to standard error, best effort.
+///
+/// On unix straight to fd 2, not through `std::io::stderr()`: its reentrant
+/// lock and `write_all` carry panics (a lock-count `expect`, a `RefCell`
+/// borrow, a reslice by the returned count) that an `Allocator` method may
+/// not reach (`tools/no-unwind-scan.sh`). Stderr is unbuffered either way, so
+/// the bytes are the same; only the lock is gone, and these are whole lines
+/// written in one call.
+#[cfg(all(unix, feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    // SAFETY: fd 2 is the process's standard error; `ManuallyDrop` keeps the
+    // `File` from closing it.
+    let f = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let mut done = 0usize;
+    while let Some(rest) = bytes.get(done..) {
+        if rest.is_empty() {
+            return;
+        }
+        match (&*f).write(rest) {
+            Ok(0) => return,
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// `bytes` to standard error, best effort.
+#[cfg(all(not(unix), feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(bytes);
 }
 
 /// `"rusty_alloc: error <n>\n"` into `buf`, without a formatter.

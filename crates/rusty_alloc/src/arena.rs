@@ -85,6 +85,13 @@ pub struct Arena {
     /// Wrapping milliseconds at which the earliest pending chunk falls due; 0
     /// when none is pending.
     purge_due_ms: AtomicU32,
+    /// For a free chunk whose `committed` bit is clear: how many 4 KiB pages
+    /// from its base are committed all the same, 0 when none are known to
+    /// be. A Normal segment commits from its base as it carves, so the chunk
+    /// it returns has a committed prefix, and the next tenant need not
+    /// commit it again ([`chunk_claim_part`], [`chunk_release_part`]).
+    /// Written only by the holder of the chunk's `used` bit.
+    part: [AtomicU32; MAX_CHUNKS],
 }
 
 /// Milliseconds of `prim::clock_now`, wrapping in `u32`, never 0 (0 marks
@@ -99,6 +106,21 @@ fn delay_ms() -> u32 {
 }
 
 /// Arm `a`'s deadline for `due` unless an earlier one is already armed.
+impl Arena {
+    /// The live chunk count, bounded by the tables' length.
+    ///
+    /// It never exceeds `MAX_CHUNKS` (registration and in-place extension
+    /// both refuse more), but an atomic load says nothing to the optimiser,
+    /// so every bitmap index derived from it carried a bounds check and a
+    /// branch to `panic_bounds_check`: eleven of the panic sites an
+    /// `Allocator` method can reach were these. The `min` is one compare and
+    /// a conditional move per call, and it states the bound once.
+    #[inline(always)]
+    fn live_chunks(&self) -> usize {
+        self.chunks_live.load(Ordering::Acquire).min(MAX_CHUNKS)
+    }
+}
+
 fn arm(a: &Arena, due: u32) {
     let due = due.max(1);
     let mut cur = a.purge_due_ms.load(Ordering::Acquire);
@@ -121,7 +143,11 @@ fn arm(a: &Arena, due: u32) {
 /// Set bits `from..to` of a chunk bitmap.
 fn set_bits(map: &[AtomicBitWord], from: usize, to: usize) {
     for j in from..to {
-        map[j / WORD_BITS].fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+        // `get`, not `[]`: no bounds-check panic on an allocator path
+        // (`tools/no-unwind-scan.sh`). The caller's range is in the map.
+        if let Some(w) = map.get(j / WORD_BITS) {
+            w.fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+        }
     }
 }
 
@@ -136,32 +162,62 @@ fn set_bits(map: &[AtomicBitWord], from: usize, to: usize) {
 /// `a` is a live descriptor and `start..start + n` lies inside its live
 /// chunks.
 unsafe fn commit_claimed(a: *mut Arena, start: usize, n: usize) -> bool {
+    // SAFETY: forwarded contract.
+    unsafe { commit_claimed_part(a, start, n, n * SEGMENT_SIZE).is_some() }
+}
+
+/// [`commit_claimed`] for a tenant that will use only the run's first
+/// `bytes` bytes (a huge block): where the run is not committed already,
+/// only that much is committed, and only the chunks it covers whole are
+/// marked. Returns how many bytes from the run's start are sure to be
+/// committed, which is all of it when it was committed already; `None` when
+/// the OS refuses (the claim is then released).
+///
+/// # Safety
+/// As [`commit_claimed`]; `0 < bytes <= n * SEGMENT_SIZE`, a multiple of the
+/// OS page size.
+unsafe fn commit_claimed_part(
+    a: *mut Arena,
+    start: usize,
+    n: usize,
+    bytes: usize,
+) -> Option<usize> {
+    let whole = n * SEGMENT_SIZE;
     if !crate::OS_PAGES {
-        return true; // memory there is committed whatever the bits say
+        return Some(whole); // memory there is committed whatever the bits say
     }
+    // The run's end, bounded by the tables' length for the optimiser (the
+    // contract already puts it inside the arena's live chunks; see
+    // `Arena::live_chunks`).
+    let end = start.saturating_add(n).min(MAX_CHUNKS);
     // SAFETY: live descriptor (caller contract).
     let all = unsafe {
-        (start..start + n).all(|j| {
+        (start..end).all(|j| {
             (*a).committed[j / WORD_BITS].load(Ordering::Acquire) & (1 << (j % WORD_BITS)) != 0
         })
     };
     if all {
-        return true;
+        return Some(whole);
     }
+    let bytes = bytes.min(whole);
     // SAFETY: the run lies inside the arena's reservation (caller contract)
     // and is ours alone while its `used` bits are set. Committing a chunk
     // that already is committed keeps its contents on both platforms.
     unsafe {
         let p = (*a).base.add(start * SEGMENT_SIZE);
-        if os::commit(p, n * SEGMENT_SIZE).is_err() {
-            for j in start..start + n {
+        if os::commit(p, bytes).is_err() {
+            for j in start..end {
                 (*a).used[j / WORD_BITS].fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
             }
-            return false;
+            return None;
         }
-        set_bits(&(*a).committed, start, start + n);
+        set_bits(
+            &(*a).committed,
+            start,
+            (start + bytes / SEGMENT_SIZE).min(end),
+        );
     }
-    true
+    Some(bytes)
 }
 
 static ARENAS: [AtomicPtr<Arena>; MAX_ARENAS] =
@@ -334,7 +390,7 @@ pub fn manage_os_memory_ex(
     let a = ARENAS[id as usize].load(Ordering::Acquire);
     // SAFETY: freshly registered arena descriptor.
     unsafe {
-        let chunks = (*a).chunks_live.load(Ordering::Acquire);
+        let chunks = (*a).live_chunks();
         for w in 0..chunks.div_ceil(WORD_BITS) {
             let bits = if (w + 1) * WORD_BITS <= chunks {
                 BitWord::MAX
@@ -427,10 +483,17 @@ pub fn chunk_alloc(restrict_id: i32) -> Option<(*mut u8, bool)> {
 /// chunk-is-zero, chunk-is-committed-in-full); the caller commits whatever it
 /// touches unless the last is true.
 pub fn chunk_claim(restrict_id: i32) -> Option<(*mut u8, bool, bool)> {
+    chunk_alloc_ex(restrict_id, false).map(|(p, zero, got)| (p, zero, got == SEGMENT_SIZE))
+}
+
+/// [`chunk_claim`] returning how many bytes from the chunk's base are
+/// committed: all of it, none, or the prefix its last tenant left
+/// ([`chunk_release_part`]). The caller commits what it touches past that.
+pub fn chunk_claim_part(restrict_id: i32) -> Option<(*mut u8, bool, usize)> {
     chunk_alloc_ex(restrict_id, false)
 }
 
-fn chunk_alloc_ex(restrict_id: i32, commit: bool) -> Option<(*mut u8, bool, bool)> {
+fn chunk_alloc_ex(restrict_id: i32, commit: bool) -> Option<(*mut u8, bool, usize)> {
     // No arenas on a one-region target: every segment comes straight from the
     // region. Folding this here is what removes the registry scan from the
     // segment-allocation path on a chip.
@@ -463,7 +526,7 @@ struct CommitRefused;
 fn chunk_alloc_inner(
     restrict_id: i32,
     commit: bool,
-) -> Result<Option<(*mut u8, bool, bool)>, CommitRefused> {
+) -> Result<Option<(*mut u8, bool, usize)>, CommitRefused> {
     let n = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
     for id in 0..n {
         if restrict_id >= 0 && id != restrict_id as usize {
@@ -478,7 +541,7 @@ fn chunk_alloc_inner(
             if restrict_id < 0 && (*a).exclusive {
                 continue;
             }
-            let chunks = (*a).chunks_live.load(Ordering::Acquire);
+            let chunks = (*a).live_chunks();
             let words = chunks.div_ceil(WORD_BITS);
             for w in 0..words {
                 loop {
@@ -512,13 +575,17 @@ fn chunk_alloc_inner(
                     let idx = w * WORD_BITS + bit;
                     // Before the dirty bit: a refused commit leaves the chunk
                     // untouched, and still zero.
+                    // Bytes committed from the base: all, or the prefix the
+                    // last tenant recorded (a full commit supersedes it).
                     let committed = if commit {
                         if !commit_claimed(a, idx, 1) {
                             return Err(CommitRefused);
                         }
-                        true
+                        SEGMENT_SIZE
+                    } else if (*a).committed[w].load(Ordering::Acquire) & (1 << bit) != 0 {
+                        SEGMENT_SIZE
                     } else {
-                        (*a).committed[w].load(Ordering::Acquire) & (1 << bit) != 0
+                        (*a).part[idx].load(Ordering::Relaxed) as usize * 4096
                     };
                     let was_dirty =
                         (*a).dirty[w].fetch_or(1 << bit, Ordering::AcqRel) & (1 << bit) != 0;
@@ -537,6 +604,18 @@ static MULTI_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// multi-bit search; the single-chunk path stays lock-free.
 #[allow(clippy::needless_range_loop)] // indexed scan over a fixed atomic table
 pub fn chunk_alloc_n(restrict_id: i32, n: usize) -> Option<(*mut u8, bool)> {
+    chunk_alloc_n_part(restrict_id, n, n.saturating_mul(SEGMENT_SIZE)).map(|(p, zero, _)| (p, zero))
+}
+
+/// [`chunk_alloc_n`] for a tenant that will use only the first `bytes` bytes
+/// of the run: a run that is not committed already has only that much
+/// committed. The third value is how many bytes from the start are sure to
+/// be committed (all of the run when it already was).
+pub fn chunk_alloc_n_part(
+    restrict_id: i32,
+    n: usize,
+    bytes: usize,
+) -> Option<(*mut u8, bool, usize)> {
     if crate::FIXED_REGION {
         return None;
     }
@@ -546,12 +625,12 @@ pub fn chunk_alloc_n(restrict_id: i32, n: usize) -> Option<(*mut u8, bool)> {
         return None;
     }
     if n == 1 {
-        return chunk_alloc(restrict_id);
+        return chunk_alloc(restrict_id).map(|(p, zero)| (p, zero, SEGMENT_SIZE));
     }
     if restrict_id < 0 && crate::options::is_enabled(27) {
         return None;
     }
-    match chunk_alloc_n_inner(restrict_id, n) {
+    match chunk_alloc_n_inner(restrict_id, n, bytes) {
         Ok(Some(r)) => return Some(r),
         Err(CommitRefused) => return None, // as in `chunk_alloc`
         Ok(None) => {}
@@ -559,14 +638,15 @@ pub fn chunk_alloc_n(restrict_id: i32, n: usize) -> Option<(*mut u8, bool)> {
     if restrict_id >= 0 || !reserve_default_arena_on_miss() {
         return None;
     }
-    chunk_alloc_n_inner(restrict_id, n).ok().flatten()
+    chunk_alloc_n_inner(restrict_id, n, bytes).ok().flatten()
 }
 
 #[allow(clippy::needless_range_loop)] // indexed scan over a fixed atomic table
 fn chunk_alloc_n_inner(
     restrict_id: i32,
     n: usize,
-) -> Result<Option<(*mut u8, bool)>, CommitRefused> {
+    bytes: usize,
+) -> Result<Option<(*mut u8, bool, usize)>, CommitRefused> {
     while MULTI_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -588,7 +668,7 @@ fn chunk_alloc_n_inner(
                 if restrict_id < 0 && (*a).exclusive {
                     continue;
                 }
-                let chunks = (*a).chunks_live.load(Ordering::Acquire);
+                let chunks = (*a).live_chunks();
                 if n > chunks {
                     continue;
                 }
@@ -639,12 +719,12 @@ fn chunk_alloc_n_inner(
                                 cur_w = usize::MAX; // reload the live word
                                 continue;
                             }
-                            if !commit_claimed(a, start, n) {
+                            let Some(got) = commit_claimed_part(a, start, n, bytes) else {
                                 return Err(CommitRefused);
-                            }
+                            };
                             let dirty_prev = (*a).dirty[w].fetch_or(mask, Ordering::AcqRel);
                             let p = (*a).base.add(start * SEGMENT_SIZE);
-                            return Ok(Some((p, dirty_prev & mask == 0)));
+                            return Ok(Some((p, dirty_prev & mask == 0, got)));
                         }
                         // CLAIM-AND-VERIFY. MULTI_LOCK excludes other
                         // multi-chunk claims but NOT the lock-free
@@ -673,9 +753,9 @@ fn chunk_alloc_n_inner(
                             cur_w = usize::MAX; // reload the live word
                             continue;
                         }
-                        if !commit_claimed(a, start, n) {
+                        let Some(got) = commit_claimed_part(a, start, n, bytes) else {
                             return Err(CommitRefused);
-                        }
+                        };
                         let mut any_dirty = false;
                         for j in start..=idx {
                             any_dirty |= (*a).dirty[j / WORD_BITS]
@@ -684,7 +764,7 @@ fn chunk_alloc_n_inner(
                                 != 0;
                         }
                         let p = (*a).base.add(start * SEGMENT_SIZE);
-                        return Ok(Some((p, !any_dirty)));
+                        return Ok(Some((p, !any_dirty, got)));
                     }
                     idx += 1;
                 }
@@ -712,7 +792,7 @@ fn find_arena(addr: usize) -> Option<(*mut Arena, usize, usize)> {
         }
         // SAFETY: live descriptor; only its base and live-chunk count are read.
         unsafe {
-            let chunks = (*a).chunks_live.load(Ordering::Acquire);
+            let chunks = (*a).live_chunks();
             let Some(span) = chunks.checked_mul(SEGMENT_SIZE) else {
                 continue;
             };
@@ -739,6 +819,25 @@ pub fn chunk_free_n(p: *mut u8, n: usize) -> bool {
 /// of the caller purging them now. True when the address belonged to an
 /// arena.
 pub fn chunk_release(p: *mut u8, n: usize, committed: Option<bool>, pending: bool) -> bool {
+    chunk_release_ex(p, n, committed, pending, 0)
+}
+
+/// Return one chunk whose first `bytes` bytes are committed and whose rest is
+/// not (`bytes` below the chunk, a multiple of 4 KiB). `pending` as in
+/// [`chunk_release`]. True when the address was an arena's.
+pub fn chunk_release_part(p: *mut u8, bytes: usize, pending: bool) -> bool {
+    chunk_release_ex(p, 1, Some(false), pending, (bytes / 4096) as u32)
+}
+
+/// [`chunk_release`], recording `part_pages` as the first chunk's committed
+/// prefix and clearing every other chunk's.
+fn chunk_release_ex(
+    p: *mut u8,
+    n: usize,
+    committed: Option<bool>,
+    pending: bool,
+    part_pages: u32,
+) -> bool {
     // Zero / overflowing `n` is false, not `start..start+n` OOB on the bitmap
     // (OH-rusty_alloc-25).
     if n == 0 {
@@ -773,6 +872,11 @@ pub fn chunk_release(p: *mut u8, n: usize, committed: Option<bool>, pending: boo
                     w.fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
                 }
             }
+        }
+        // The committed prefix, for the next tenant. Written before the
+        // `used` release below publishes the chunk.
+        for j in start..end {
+            (*a).part[j].store(if j == start { part_pages } else { 0 }, Ordering::Relaxed);
         }
         if crate::OS_PAGES && pending {
             let now = now_ms();
@@ -836,7 +940,7 @@ pub fn purge_due(force: bool) -> usize {
             }
             let delay = delay_ms();
             let decommits = crate::options::is_enabled(5); // purge_decommits
-            let chunks = (*a).chunks_live.load(Ordering::Acquire);
+            let chunks = (*a).live_chunks();
             let mut next: Option<u32> = None;
             for w in 0..chunks.div_ceil(WORD_BITS) {
                 let mut pend = (*a).purge_pending[w].load(Ordering::Acquire);
@@ -866,6 +970,7 @@ pub fn purge_due(force: bool) -> usize {
                     if os::purge(p, SEGMENT_SIZE, decommits).is_ok() {
                         if decommits {
                             (*a).committed[w].fetch_and(!m, Ordering::AcqRel);
+                            (*a).part[j].store(0, Ordering::Relaxed);
                         }
                         purged += 1;
                     }
@@ -969,7 +1074,7 @@ pub(crate) fn adopt_os_block(ptr: *mut u8, size: usize) -> Option<i32> {
                 if (*a).exclusive || !(*a).owned {
                     continue;
                 }
-                let chunks = (*a).chunks_live.load(Ordering::Acquire);
+                let chunks = (*a).live_chunks();
                 if (*a).base.addr() + chunks * SEGMENT_SIZE != addr || chunks + n > MAX_CHUNKS {
                     continue;
                 }
@@ -1020,7 +1125,7 @@ pub fn arena_area(id: i32) -> (*mut u8, usize) {
     }
     // SAFETY: live descriptor.
     unsafe {
-        let chunks = (*a).chunks_live.load(Ordering::Acquire);
+        let chunks = (*a).live_chunks();
         ((*a).base, chunks.checked_mul(SEGMENT_SIZE).unwrap_or(0))
     }
 }
@@ -1045,7 +1150,7 @@ pub fn arenas_print(out: &mut dyn FnMut(&str)) {
         }
         // SAFETY: live descriptor.
         unsafe {
-            let chunks = (*a).chunks_live.load(Ordering::Acquire);
+            let chunks = (*a).live_chunks();
             let mut used = 0usize;
             for w in 0..chunks.div_ceil(WORD_BITS) {
                 used += (*a).used[w].load(Ordering::Relaxed).count_ones() as usize;

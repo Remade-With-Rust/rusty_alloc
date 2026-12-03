@@ -28,13 +28,22 @@ fn qround(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 }
 
 impl Random {
-    /// Empty (unseeded) stream — call [`reseed`](Self::reseed) before use.
+    /// Empty (unseeded) stream. It seeds itself from OS entropy at its first
+    /// draw; [`reseed`](Self::reseed) or [`seed_from`](Self::seed_from) seed
+    /// it sooner.
     pub const fn new() -> Random {
         Random {
             state: [0; 16],
             out: [0; 16],
             used: 16,
         }
+    }
+
+    /// Whether this stream has been seeded ([`seed_from`](Self::seed_from)
+    /// writes the constant words; [`new`](Self::new) leaves them zero).
+    #[inline]
+    pub const fn is_seeded(&self) -> bool {
+        self.state[0] != 0
     }
 
     /// Seed from `key` (32 bytes as 8 words) and a stream id.
@@ -83,6 +92,12 @@ impl Random {
     }
 
     fn refill(&mut self) {
+        // A stream is seeded at its first draw, not when it is made: most
+        // heaps never draw (see `init::create_heap_uninstalled`). One load
+        // and a branch per sixteen words.
+        if !self.is_seeded() {
+            self.reseed();
+        }
         let mut x = self.state;
         for _ in 0..4 {
             // 8 rounds = 4 double-rounds
@@ -110,12 +125,16 @@ impl Random {
     /// Next 32 random bits.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        if self.used >= 16 {
+        // The index is `used` or, after a refill, 0: the `else` arm is
+        // below 16, so the optimiser drops the bounds check and its panic.
+        let i = if self.used >= 16 {
             self.refill();
-        }
-        let v = self.out[self.used];
-        self.used += 1;
-        v
+            0
+        } else {
+            self.used
+        };
+        self.used = i + 1;
+        self.out[i]
     }
 
     /// A full `usize` of random bits.
@@ -201,7 +220,22 @@ fn os_entropy(key: &mut [u32; 8]) -> bool {
     // SAFETY: reinterpreting our own [u32; 8] as bytes for the read.
     let buf =
         unsafe { core::slice::from_raw_parts_mut(key.as_mut_ptr().cast::<u8>(), key.len() * 4) };
-    f.read_exact(buf).is_ok()
+    // `read_exact` reslices by the count `read` returns, and a count past the
+    // end would be a panic (a bounds check std cannot drop). Here a bad count
+    // ends the loop through `get_mut`: no panic site on the allocator's paths.
+    let mut got = 0usize;
+    while let Some(rest) = buf.get_mut(got..) {
+        if rest.is_empty() {
+            return true;
+        }
+        match f.read(rest) {
+            Ok(0) => return false,
+            Ok(n) => got = got.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(miri)]

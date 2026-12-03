@@ -31,6 +31,34 @@ use crate::types::{
 /// Largest bin index actually reachable from a size (rest are M3 large pages).
 pub const MAX_NORMAL_BIN: usize = bins_max();
 
+/// Groups of eight in [`Heap::queues_live`]: one byte per page queue, read
+/// back eight at a time as a `u64`. Sixteen groups, so a mark indexes with
+/// `bin & 127` and carries no bounds check; the sweep reads only the groups
+/// that hold normal bins.
+const LIVE_WORDS: usize = 16;
+const _: () = assert!(BIN_COUNT <= 8 * LIVE_WORDS);
+const SWEEP_WORDS: usize = MAX_NORMAL_BIN / 8 + 1;
+
+/// Group `w` of [`Heap::queues_live`] as one `u64`, byte `k` = bin `8w + k`.
+#[inline(always)]
+fn live_group(live: &[u8; 8 * LIVE_WORDS], w: usize) -> u64 {
+    let mut g = [0u8; 8];
+    g.copy_from_slice(&live[w * 8..w * 8 + 8]);
+    u64::from_le_bytes(g)
+}
+
+/// The bytes of [`Heap::queues_live`] that a collect sweeps, as `u64` masks:
+/// bins `1..=MAX_NORMAL_BIN`, exactly the range the sweep walked one by one.
+const NORMAL_BIN_BYTES: [u64; LIVE_WORDS] = {
+    let mut m = [0u64; LIVE_WORDS];
+    let mut b = 1;
+    while b <= MAX_NORMAL_BIN {
+        m[b / 8] |= 0xFFu64 << ((b % 8) * 8);
+        b += 1;
+    }
+    m
+};
+
 /// Largest bin whose block size still fits the `direct[]` fast-path table.
 ///
 /// `update_direct` returns immediately for anything above this, so the
@@ -251,6 +279,35 @@ pub struct Heap {
     ///
     /// Last, so no other field moves.
     pub no_reclaim: bool,
+    /// When [`Heap::purge_tick`] next has something to do, as a
+    /// `prim::clock_now` time, or 0 for never: the earliest purge deadline
+    /// (`Segment::purge_expire`) [`Heap::retire_span`] has seen, or the end
+    /// of the current look's delay.
+    pub purge_next: u64,
+    /// When [`Heap::purge_tick`] last looked at this heap's free spans, in
+    /// milliseconds of `prim::clock_now`, wrapping.
+    pub purge_seen_ms: u32,
+    /// One bit per bin: this heap has carved a page for it
+    /// (`fresh_page`; maintained only under `PAGE_LAZY_COMMIT`).
+    pub bins_seen: u128,
+    /// One byte per page queue, non-zero when the queue MAY hold a page; zero
+    /// means the queue is empty. Set where a page enters an empty bin queue (a fresh
+    /// page, an adopted page, a full page returning), cleared only by the
+    /// collect sweep when it leaves a queue empty. The sweep visits the set
+    /// bits instead of all `MAX_NORMAL_BIN` queues: a thread that used three
+    /// size classes paid ~6.5 instructions for each of the other seventy at
+    /// exit (census 4, vein 10). Last in the struct so no hot field moves.
+    ///
+    /// Bytes, not bits: as a bitmap the mark was a word select, a shift, a
+    /// load, an OR and a store, ~6 instructions on every fresh page, and lua
+    /// (which never collects) paid +3,089 for it. A byte is one store.
+    ///
+    /// Flat, indexed by `bin & 127`: as `[[u8; 8]; 16]` indexed
+    /// `[bin >> 3 & 15][bin & 7]`, LLVM rebuilt the offset from two masks,
+    /// six instructions at every fresh page instead of two.
+    pub queues_live: [u8; 8 * LIVE_WORDS],
+    /// This heap's thread is ending (`collect_for_thread_exit`).
+    pub exiting: bool,
 }
 
 /// The page-queue table every heap starts from, with each bin's block size
@@ -324,6 +381,11 @@ impl Heap {
             guarded_max: usize::MAX,
             stats: Stats::new(),
             no_reclaim: false,
+            purge_next: 0,
+            purge_seen_ms: 0,
+            bins_seen: 0,
+            queues_live: [0; 8 * LIVE_WORDS],
+            exiting: false,
         }
     }
 
@@ -429,6 +491,10 @@ impl Heap {
         // the queue front's `free` list is always dry and the peek can never
         // hit. It pays only where a populated free list is actually left
         // behind, which is why it lives here and not there.
+        // `queue_at`'s check, then a plain index the check proves in range.
+        if bin > BIN_FULL {
+            crate::abort();
+        }
         let p = self.pages[bin].first;
         if !p.is_null() {
             // SAFETY: queue members are live pages of this heap and we hold
@@ -489,7 +555,7 @@ impl Heap {
     /// hit rate 94 %). Out here the fast path is a leaf.
     #[cold]
     #[inline(never)]
-    fn zalloc_generic(&mut self, size: usize) -> *mut u8 {
+    pub(crate) fn zalloc_generic(&mut self, size: usize) -> *mut u8 {
         // Slow/large path: rare, and the generic allocator has resolved the
         // page anyway. Recover the usable size the general way.
         let (b, is_zero) = self.malloc_generic(size);
@@ -1036,6 +1102,11 @@ impl Heap {
     /// Carve a fresh page for `bin` from the segment list (new segment if all
     /// are exhausted) and push it to the queue front.
     fn fresh_page(&mut self, bin: usize, bsize: usize) -> *mut Page {
+        // Marked HERE, while `bin` is in its argument register, not beside
+        // the push: there it kept `bin` live across the carve and cost
+        // `malloc_generic_walk` ~9 instructions per fresh page (lua +5,446).
+        // A mark left by a failed carve only makes the sweep look once.
+        self.mark_queue_live(bin);
         let slices = if bsize <= SMALL_OBJ_SIZE_MAX {
             1
         } else {
@@ -1043,7 +1114,22 @@ impl Heap {
         };
         // SAFETY: heap lock held; segments list is owned by this heap.
         unsafe {
-            let Some((p, fresh)) = self.span_from_segments(slices) else {
+            // A medium page commits as it fills (`PAGE_LAZY_COMMIT`), and so
+            // does the FIRST small page this heap carves for a size class.
+            // That page is the one that may hold three blocks for the life
+            // of the thread; by its second page the class is in use, and a
+            // page that fills pays two more commit calls for nothing.
+            // Measured on fast-decomp, small pages held 2.1 MiB (one thread)
+            // and 7.2 MiB (six) committed and never touched.
+            let lazy = segment::PAGE_LAZY_COMMIT
+                && (slices > 1 || {
+                    let bit = 1u128 << bin;
+                    let first = self.bins_seen & bit == 0;
+                    self.bins_seen |= bit;
+                    first
+                });
+            let first = if lazy { segment::lazy_first(slices) } else { 0 };
+            let Some((p, fresh)) = self.span_from_segments(slices, first) else {
                 return ptr::null_mut();
             };
             (*p).block_size = bsize;
@@ -1098,22 +1184,102 @@ impl Heap {
         }
     }
 
+    /// Give back the free spans this heap has now seen free for a whole
+    /// `purge_delay`, in every segment it owns.
+    ///
+    /// A scheduled purge used to run only when the SAME segment freed another
+    /// candidate, or on the periodic collect (every 10,000 generic trips). A
+    /// heap that freed its large spans and went on to other work kept them
+    /// resident for as long as that took: on fast-decomp's Godot run that was
+    /// about 120 MiB of the peak (issue 63). Carving a span is where a heap
+    /// takes memory, so it is where it looks at what it is holding.
+    ///
+    /// It looks at most once a delay, and purges a span only if the span was
+    /// already free at the LAST look: free then, free now, a delay or more
+    /// apart. Purging everything due at the first carve after a pause is what
+    /// a first cut did, and it purged exactly the memory about to be reused:
+    /// a loop that frees 50 MiB, sleeps 25 ms and allocates it again ran its
+    /// allocations 2.2 times slower, every page refaulted. Under this rule
+    /// that loop purges nothing, and a span nobody takes goes back at the
+    /// second look. The clock is read only while a deadline is running.
+    ///
+    /// # Safety
+    /// Heap lock held.
+    #[cold]
+    #[inline(never)]
+    unsafe fn purge_tick(&mut self) {
+        if !(crate::OS_PAGES && crate::options::get(15) > 0) {
+            self.purge_next = 0;
+            return;
+        }
+        let now = crate::prim::clock_now();
+        if now < self.purge_next {
+            return;
+        }
+        let delay = segment::delay_ms();
+        let now_ms = (now / 1_000_000) as u32;
+        let since = now_ms.wrapping_sub(self.purge_seen_ms);
+        if since < delay {
+            // A deadline fell due inside the current look's delay.
+            self.purge_next = now.saturating_add(u64::from(delay - since) * 1_000_000);
+            return;
+        }
+        // SAFETY: heap lock held; the segment list is this heap's.
+        unsafe {
+            let mut left = false;
+            let mut s = self.segments;
+            while !s.is_null() {
+                if (*s).purge_expire != 0 {
+                    self.stats.purges += segment::purge_aged(s, now, since) as u64;
+                    left |= (*s).purge_expire != 0;
+                }
+                s = (*s).next;
+            }
+            self.purge_seen_ms = now_ms;
+            self.purge_next = if left {
+                now.saturating_add(u64::from(delay) * 1_000_000).max(1)
+            } else {
+                0
+            };
+        }
+    }
+
     /// First-fit a span across owned segments, allocating a new segment when
     /// all are exhausted. Returns (span start, span-is-fresh-zero).
     ///
     /// # Safety
     /// Heap lock held.
-    unsafe fn span_from_segments(&mut self, slices: usize) -> Option<(*mut Page, bool)> {
+    unsafe fn span_from_segments(
+        &mut self,
+        slices: usize,
+        lazy: usize,
+    ) -> Option<(*mut Page, bool)> {
+        /// `span_alloc`, or its lazily committing form for a caller that
+        /// asks: `lazy` is `segment::span_alloc_first`'s `first`, or 0.
+        #[inline(always)]
+        unsafe fn carve(seg: *mut Segment, slices: usize, lazy: usize) -> (*mut Page, bool) {
+            // SAFETY: forwarded contract.
+            unsafe {
+                if segment::PAGE_LAZY_COMMIT && lazy != 0 {
+                    segment::span_alloc_first(seg, slices, lazy)
+                } else {
+                    span_alloc(seg, slices)
+                }
+            }
+        }
         /// Stall guard, NOT a reclaim budget: a huge orphan backlog must not
         /// let a single allocation walk the whole abandoned list.
         const MAX_ADOPT: usize = 32;
 
         // SAFETY: heap lock held; segments list is owned by this heap.
         unsafe {
+            if self.purge_next != 0 {
+                self.purge_tick();
+            }
             let mut seg = self.segments;
             while !seg.is_null() {
                 let was_empty = (*seg).used_pages == 0;
-                let (p, fresh) = span_alloc(seg, slices);
+                let (p, fresh) = carve(seg, slices, lazy);
                 if !p.is_null() {
                     if was_empty {
                         self.empty_segments -= 1;
@@ -1151,7 +1317,7 @@ impl Heap {
                     continue;
                 }
                 let was_empty = (*aseg).used_pages == 0;
-                let (p, fresh) = span_alloc(aseg, slices);
+                let (p, fresh) = carve(aseg, slices, lazy);
                 if !p.is_null() {
                     if was_empty && self.empty_segments > 0 {
                         self.empty_segments -= 1;
@@ -1161,10 +1327,16 @@ impl Heap {
             }
             // A first segment commits what the span needs; a later one a
             // whole step (see `later_segment_first`).
-            let first = if self.segments.is_null() {
-                slices
+            // (A lazily committed page asks for its first slice only.)
+            let want = if segment::PAGE_LAZY_COMMIT && lazy != 0 {
+                1
             } else {
-                segment::later_segment_first(slices)
+                slices
+            };
+            let first = if self.segments.is_null() {
+                want
+            } else {
+                segment::later_segment_first(want)
             };
             let seg = segment::segment_alloc_for(self.arena_id, first).ok()?;
             #[cfg(ra_shared_light_heap)]
@@ -1172,7 +1344,7 @@ impl Heap {
             self.stats.segments += 1;
             (*seg).next = self.segments;
             self.segments = seg;
-            let (p, fresh) = span_alloc(seg, slices);
+            let (p, fresh) = carve(seg, slices, lazy);
             debug_assert!(!p.is_null());
             Some((p, fresh))
         }
@@ -1190,7 +1362,11 @@ impl Heap {
             // the liveness and the contents' zero-ness change.
             self.large_freed = false;
             let c = self.large_cache;
-            if !c.is_null() && (*c).slice_count as usize == slices {
+            // (A cached span may be short: see `block_size` below.)
+            if !c.is_null()
+                && (*c).slice_count as usize == slices
+                && (!segment::PAGE_LAZY_COMMIT || (*c).block_size >= size)
+            {
                 self.large_cache = ptr::null_mut();
                 (*c).used = 1;
                 (*c).free_is_zero = false;
@@ -1205,10 +1381,26 @@ impl Heap {
             // `free_large_span` did), and the extra call, inlined into
             // `malloc_generic_once`, cost every generic allocation +3 Ir (big
             // 92 -> 95, mixed +2.2) though none of them is large.
-            let Some((p, fresh)) = self.span_from_segments(slices) else {
+            // A span is whole slices and the block rarely is: commit the
+            // block's OS pages and leave the rest of its last slice reserved
+            // (`PAGE_LAZY_COMMIT`). On fast-decomp's OpenTTD run that tail
+            // was 32 KiB a block over 510 large blocks. The block's size is
+            // then what was committed, so nothing can be asked to use the
+            // tail: `usable_size`, and with it every in-place `realloc`,
+            // reads `block_size`.
+            let bytes = if segment::PAGE_LAZY_COMMIT {
+                crate::os::page_align_up(size)
+            } else {
+                0
+            };
+            let Some((p, fresh)) = self.span_from_segments(slices, bytes) else {
                 return (ptr::null_mut(), false);
             };
-            (*p).block_size = slices * SEGMENT_SLICE_SIZE;
+            (*p).block_size = if segment::PAGE_LAZY_COMMIT && (*p).lazy_end != 0 {
+                bytes
+            } else {
+                slices * SEGMENT_SLICE_SIZE
+            };
             (*p).reserved = 1;
             (*p).capacity = 1;
             (*p).used = 1;
@@ -1660,6 +1852,43 @@ impl Heap {
         unsafe { self.collect_inner(true, false) }
     }
 
+    /// [`collect_for_teardown`](Self::collect_for_teardown) for a heap whose
+    /// THREAD is ending: every segment it keeps is next freed whole or
+    /// abandoned, so its freed spans are not scheduled for a delayed purge
+    /// (`segment::span_free_unscheduled`).
+    ///
+    /// # Safety
+    /// As [`collect`](Self::collect).
+    pub unsafe fn collect_for_thread_exit(&mut self) {
+        self.exiting = true;
+        // SAFETY: forwarded contract.
+        unsafe { self.collect_inner(true, false) };
+        self.exiting = false;
+    }
+
+    /// The queue of `bin`, a page's own bin, which is never past `BIN_FULL`.
+    ///
+    /// Checked into an abort, not a bounds-check panic: an `Allocator` method
+    /// must not unwind (`tools/no-unwind-scan.sh`), and a bin out of range is
+    /// a corrupted page, which the allocator aborts on everywhere else. It is
+    /// the bounds check's own compare and branch, so it costs nothing over
+    /// `self.pages[bin]`. REFUTED first: `bin.min(BIN_FULL)` is a `cmov`, which
+    /// takes no immediate, so a `mov` more: `aligned` +0.07 Ir/op,
+    /// `aligned_alloc` +0.06, exactly one per `malloc_aligned_at_slow`.
+    #[inline(always)]
+    fn queue_at(&mut self, bin: usize) -> *mut PageQueue {
+        if bin > BIN_FULL {
+            crate::abort();
+        }
+        &raw mut self.pages[bin]
+    }
+
+    /// Record that bin queue `bin` may now hold a page (see `queues_live`).
+    #[inline(always)]
+    fn mark_queue_live(&mut self, bin: usize) {
+        self.queues_live[bin & (8 * LIVE_WORDS - 1)] = 1;
+    }
+
     /// # Safety
     /// Owner thread; `reclaim` only when this heap will REMAIN live.
     unsafe fn collect_inner(&mut self, force: bool, reclaim: bool) {
@@ -1710,7 +1939,6 @@ impl Heap {
                 }
             }
             self.process_delayed();
-            let mut bin = 1;
             // Running queue pointer: `self.pages[bin]` re-indexed the array
             // (and re-borrowed `self`) on every one of the MAX_NORMAL_BIN
             // steps, on every collect.
@@ -1733,54 +1961,72 @@ impl Heap {
                 usize::MAX
             };
             let mut slot_now: Option<Option<u32>> = None;
+            // Only the queues `queues_live` marks, in ascending bin order as
+            // before; every other queue is empty by that field's invariant.
+            #[cfg(debug_assertions)]
+            for b in 1..=MAX_NORMAL_BIN {
+                debug_assert!(
+                    self.queues_live[b] != 0 || self.pages[b].first.is_null(),
+                    "bin {b} holds a page but is not marked live"
+                );
+            }
             let qbase: *mut PageQueue = (&raw mut self.pages).cast::<PageQueue>();
-            let mut q: *mut PageQueue = qbase.add(1);
-            while bin <= MAX_NORMAL_BIN {
-                let mut p = (*q).first;
-                while !p.is_null() {
-                    let next = (*p).next;
-                    if page_collect(p) {
-                        self.saw_remote_free = true;
+            let mut w = 0;
+            while w < SWEEP_WORDS {
+                let mut live = live_group(&self.queues_live, w) & NORMAL_BIN_BYTES[w];
+                while live != 0 {
+                    let k = (live.trailing_zeros() / 8) as usize;
+                    live &= !(0xFFu64 << (k * 8));
+                    let bin = w * 8 + k;
+                    let q: *mut PageQueue = qbase.add(bin);
+                    let mut p = (*q).first;
+                    while !p.is_null() {
+                        let next = (*p).next;
+                        if page_collect(p) {
+                            self.saw_remote_free = true;
+                        }
+                        // An all-free page is freed HERE regardless of whether it
+                        // is its bin's only one. That is upstream:
+                        // `mi_heap_page_collect` calls `_mi_page_free` whenever
+                        // `mi_page_all_free(page)`, at every collect level, with the
+                        // comment "this will free retired pages as well". The
+                        // keep-one-page-per-bin reuse cache is `mi_page_retire`'s
+                        // policy, on the FREE path — not collect's.
+                        //
+                        // Ours borrowed that exemption into collect, so no collect
+                        // at any level could return a size class's slice to a
+                        // different class. Invisible at the shipped 32 MiB geometry
+                        // (512 slices per segment absorb a cached page per class);
+                        // fatal at the small profile's 16, where P4d watched 512 B
+                        // capacity decay 168 -> 8 blocks and 22,533 of 50,000 churn
+                        // allocations return null with 61,440 bytes of the region
+                        // still free. docs/plans/small-metal.md §2.14.
+                        if page_all_free(p) {
+                            queue_remove(q, p);
+                            self.update_direct(bin);
+                            let seg = segment_of(p.cast::<u8>());
+                            // `seg` is not touched again; `next` is a QUEUED page,
+                            // and a released segment has no queued pages (release
+                            // requires used_pages == 0).
+                            let _ = self.retire_span(seg, p); // nosemgrep: discarded-lifecycle-result -- terminal, see comment above
+                        } else if purge_on && (*p).block_size >= slot_min {
+                            let now = *slot_now.get_or_insert_with(|| {
+                                (!force).then(|| (crate::prim::clock_now() / 1_000_000) as u32)
+                            });
+                            self.stats.purges += crate::page::page_purge_free_slots(
+                                p,
+                                now,
+                                crate::options::get(15).clamp(0, i64::from(u32::MAX / 2)) as u32,
+                                crate::options::is_enabled(5),
+                            ) as u64;
+                        }
+                        p = next;
                     }
-                    // An all-free page is freed HERE regardless of whether it
-                    // is its bin's only one. That is upstream:
-                    // `mi_heap_page_collect` calls `_mi_page_free` whenever
-                    // `mi_page_all_free(page)`, at every collect level, with the
-                    // comment "this will free retired pages as well". The
-                    // keep-one-page-per-bin reuse cache is `mi_page_retire`'s
-                    // policy, on the FREE path — not collect's.
-                    //
-                    // Ours borrowed that exemption into collect, so no collect
-                    // at any level could return a size class's slice to a
-                    // different class. Invisible at the shipped 32 MiB geometry
-                    // (512 slices per segment absorb a cached page per class);
-                    // fatal at the small profile's 16, where P4d watched 512 B
-                    // capacity decay 168 -> 8 blocks and 22,533 of 50,000 churn
-                    // allocations return null with 61,440 bytes of the region
-                    // still free. docs/plans/small-metal.md §2.14.
-                    if page_all_free(p) {
-                        queue_remove(q, p);
-                        self.update_direct(bin);
-                        let seg = segment_of(p.cast::<u8>());
-                        // `seg` is not touched again; `next` is a QUEUED page,
-                        // and a released segment has no queued pages (release
-                        // requires used_pages == 0).
-                        let _ = self.retire_span(seg, p); // nosemgrep: discarded-lifecycle-result -- terminal, see comment above
-                    } else if purge_on && (*p).block_size >= slot_min {
-                        let now = *slot_now.get_or_insert_with(|| {
-                            (!force).then(|| (crate::prim::clock_now() / 1_000_000) as u32)
-                        });
-                        self.stats.purges += crate::page::page_purge_free_slots(
-                            p,
-                            now,
-                            crate::options::get(15).clamp(0, i64::from(u32::MAX / 2)) as u32,
-                            crate::options::is_enabled(5),
-                        ) as u64;
+                    if (*q).first.is_null() {
+                        self.queues_live[bin] = 0;
                     }
-                    p = next;
                 }
-                bin += 1;
-                q = q.wrapping_add(1);
+                w += 1;
             }
             // Scheduled purges (positive `purge_delay`): those past their
             // deadline, or all of them on a forced collect, which is what
@@ -1903,6 +2149,7 @@ impl Heap {
                         // by the M8 parallel gate). Empty pages are queued
                         // like any other and retired by the next collect.
                         queue_push_front(&raw mut self.pages[bin], slot);
+                        self.mark_queue_live(bin);
                     } else {
                         // Large single-block span: stays unqueued; a dead one
                         // is retired by a later collect, same rule as above.
@@ -1948,7 +2195,9 @@ impl Heap {
             let mut idx = segment::HEADER_SLICES;
             let mut retired_any = false;
             while saw_large_span && idx < (*seg).next_free_slice as usize {
-                let slot: *mut Page = &raw mut (*seg).pages[idx];
+                // By pointer: `idx` is below `next_free_slice`, so in the
+                // table, and indexing kept a bounds check (a panic path).
+                let slot: *mut Page = (&raw mut (*seg).pages).cast::<Page>().add(idx);
                 let len = ((*slot).slice_count as usize).max(1);
                 if (*slot).block_size > 0
                     && segment::slice_owner(seg, idx) == slot
@@ -2067,7 +2316,7 @@ impl Heap {
         // SAFETY: forwarded contract.
         unsafe {
             let bin = (*pg).bin as usize;
-            let q: *mut PageQueue = &raw mut self.pages[bin];
+            let q: *mut PageQueue = self.queue_at(bin);
             // NOTE (RSS investigation, 2026-08-06): deferring this retire —
             // keeping the emptied page queued so the next round reuses the SAME
             // memory instead of first-fitting a span elsewhere — was tried and
@@ -2155,10 +2404,12 @@ impl Heap {
                         // `update_direct` is needed ONLY when the queue was
                         // empty, because that is the only way a push to the
                         // BACK can move the head the table tracks.
-                        let q: *mut PageQueue = &raw mut self.pages[bin];
+                        let q: *mut PageQueue = self.queue_at(bin);
                         let was_empty = (*q).first.is_null();
                         queue_push_back(q, pg);
                         if was_empty {
+                            // A non-empty queue is already marked live.
+                            self.mark_queue_live(bin);
                             self.update_direct(bin);
                         }
                     }
@@ -2170,7 +2421,7 @@ impl Heap {
                     // that is already hot in L1 costs less than spilling.
                     if page_all_free(pg) {
                         let bin = (*pg).bin as usize;
-                        let q: *mut PageQueue = &raw mut self.pages[bin];
+                        let q: *mut PageQueue = self.queue_at(bin);
                         // `first == pg` is also exactly the condition under
                         // which `queue_remove` moves the head.
                         let was_first = (*q).first == pg;
@@ -2254,8 +2505,17 @@ impl Heap {
         unsafe {
             // span_free coalesces, then purges the merged span (the RSS
             // lever) and reports whether it did.
-            self.stats.purges += span_free(seg, pg) as u64;
+            self.stats.purges += if self.exiting {
+                segment::span_free_unscheduled(seg, pg)
+            } else {
+                span_free(seg, pg)
+            } as u64;
             self.stats.pages_retired += 1;
+            // A purge candidate is waiting in `seg`: remember when it is due.
+            let due = (*seg).purge_expire;
+            if due != 0 && (self.purge_next == 0 || due < self.purge_next) {
+                self.purge_next = due;
+            }
             if (*seg).used_pages == 0 {
                 if self.empty_segments == 0 {
                     // Park one empty segment for reuse (stays in the list —
@@ -2364,6 +2624,13 @@ impl Heap {
         // `bins::bin_size`'s shift-and-mask arithmetic on every call was work
         // the struct had already done — and the load is free, because the very
         // next line touches `self.pages[bin]` anyway.
+        //
+        // Checked like `queue_at`, into an abort: without it the index here
+        // keeps a bounds check (a panic path; `tools/no-unwind-scan.sh`) where
+        // the caller's own check does not reach. Where it does, this folds.
+        if bin > BIN_FULL {
+            crate::abort();
+        }
         let bsize = self.pages[bin].block_size;
         if bsize > SMALL_SIZE_MAX {
             return;
@@ -2454,7 +2721,12 @@ pub unsafe fn visit_segment_blocks(
                 return true;
             }
             let bsize = (*pg).block_size;
-            let block = seg.cast::<u8>().add((*seg).total_size - bsize);
+            // The block starts at the page's area. (This was
+            // `seg + total_size - bsize`, right while `block_size` was the
+            // whole reservation past the block's start and wrong since it
+            // became the size asked for: a 33 MiB block in a 64 MiB chunk
+            // pair was reported 31 MiB above where it is.)
+            let block = (*pg).area;
             let area = AreaInfo {
                 blocks: block,
                 reserved: bsize,

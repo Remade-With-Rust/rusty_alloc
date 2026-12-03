@@ -883,6 +883,126 @@ the global one does. Elsewhere `heap_realloc_fast` is the old
 `heap_realloc`, so Windows and macOS get the allocate and free halves and
 not the realloc half.
 
+## Optimization round, 2026-12-02 (five veins, two wins each)
+
+On top of the issue 63 work (`docs/plans/windows-commit-footprint.md`), before
+release. Method as before, with three instruments added in
+`bench/issue63/`: `mine.sh` (paired trees in one invocation: opscan Ir/op by
+the two-point estimator, allocator-object self Ir on perl, sqlite, lua and
+python with an output hash as the work anchor, and `thr`, a C program that
+starts and joins short threads, in Ir per thread), `mine-rs.sh` (the
+`bench/rust-globalalloc` workloads, whole-program Ir per n steps, checksum as
+anchor) and a system-call count by `valgrind --tool=none --trace-syscalls=yes`.
+Null arm: identical trees read 0 on every opscan op, and perl moves by up to
+about 2,600 between builds of identical source.
+
+| vein | win | measured |
+|---|---|---|
+| 4, thread exit | a collect sweeps only bin queues that may hold a page (vein 10's `6fc177d`, merged) | thr **-343.75** Ir per thread |
+| 4 | a heap's CSPRNG seeds itself at its first draw, not at creation | thr **-501** per thread; `open`/`read`/`close` of `/dev/urandom` gone (600 system calls for 200 threads) |
+| 5, span-path system calls | a dying thread's freed spans are not scheduled for a delayed purge (`span_free_unscheduled`) | thr **-307.5** per thread; clock reads 1,199 -> 399, `madvise` 401 -> 201 (200 threads) |
+| 5 | a returned chunk records its committed prefix; the next segment takes it as committed | thr **-209.75** per thread; `mprotect` 609 -> 12 (200 threads) |
+| 1, realloc | the realloc leaf copies 65..=128 bytes in line, on an arm of its own | opscan realloc 203.92 -> **191.11**; `Vec` through the global handle **-14.1** Ir per step |
+| 1 | the same arm in a first-class heap's realloc (`heap_realloc_fast`) | `Vec` in a heap **-10.4** per step |
+| 3, calloc | a medium or large `calloc` goes straight to the generic path (`zalloc_generic_from`; `zalloc_slow` re-asked the direct table) | calloc_big **-2.00** per op |
+| 3 | a free span purged by a decommit reads as zero, and `calloc` of it zeroes nothing | calloc_large under `purge_delay = 0`: 262,674 -> **483** per op (the `memset` of 256 KiB) |
+| 2, panic sites | the bin formula and the small-bin table masked to a bound LLVM can see | panic sites **28 -> 27**; lua -2,966, perl -3,182, sqlite -104 allocator Ir |
+| 2 | an arena's live chunk count bounded once where it is loaded (`Arena::live_chunks`) | panic sites **27 -> 15**; thr -20.5 per thread |
+
+Found and fixed on the way: the purge of an abandoned segment's free spans was
+gated on `options::is_enabled(30)` (`guarded_min`) instead of
+`abandoned_page_purge` from 0.3.0 to 2.6.1, so it never ran by default; it is
+unconditional now, as `options` documents, and `tests/abandon_purge.rs` holds
+it.
+
+Totals against the tree before the round, in one paired run, outputs
+identical (sqlite +40 and perl +166 are inside their between-build spread):
+
+| instrument | before | after |
+|---|---:|---:|
+| thr, Ir per short thread | 9,927.55 | 8,509.69 (**-14.3 %**) |
+| rust-threads (200 threads), whole program | 2,658,387 | 2,411,397 (**-9.3 %**) |
+| vec_global / vec_direct, per 20,000 steps | 50,668,795 | 50,365,901 (-0.60 %) |
+| vec_heap | 50,488,134 | 50,257,909 (-0.46 %) |
+| opscan realloc / huge / aligned | 204.24 / 145.00 / 79.76 | 190.79 / 138.00 / 79.50 |
+| lua / python, allocator Ir | 19,874,551 / 138,942 | 19,871,345 / 138,649 |
+| panic sites reachable from an `Allocator` method | 28 | 15 |
+
+Gates: the Linux CI jobs locally (38 steps, every clippy configuration and
+geometry), miri on the core crate (70 passed), the Windows test matrix (six
+configurations), and three new permanent cases in `tools/gate-selftest.sh`
+(the abandon purge, the zero-span merge, the realloc leaf's 128-byte arm),
+each seen to fire.
+
+### Refuted in this round
+
+- **Zeroing a recycled block of up to 128 bytes in line** instead of
+  `memset`: calloc_batch (64 bytes) -0.99, calloc (256 bytes) +2.82 for the
+  size compare in front of the `memset`. glibc's `memset` is already about as
+  short as the ladder at 64 bytes.
+- **The calloc miss's zeroing out of line in tail position**, to drop
+  `zalloc_generic`'s frame: +5. LLVM kept `b` in a callee-saved register
+  around the call anyway, and the helper took a frame of its own.
+- **The 65..=128 rung at the top of the copy ladder**: realloc -10.25 and
+  every shorter copy +2 (lua +119,645). Inside the 33..=64 rung: the 64-byte
+  copy still +1 compare. Only an arm of its own in the leaf was free.
+- **Masking the bin formula's bit index** (`b & 15`): nothing, since the
+  `- 3` still wraps for `b = 0`; masking the result works.
+
+### Left
+
+- ~~15 panic sites~~: zero since the same day; see the next section.
+- Each short thread still reads the clock twice (the chunk's pending stamp
+  and the arena's purge check) and commits nothing, purges once.
+- `calloc`'s own share over `malloc` is now the multiply and the zero test;
+  the rest is `memset`.
+
+## Panic sites to zero, and the `Allocator` guard off, 2026-12-02
+
+Every fix measured against the same frozen tree in one invocation (opscan,
+perl, sqlite, lua, python, `thr`, the seven Rust workloads), outputs
+identical; a fix that moved an instrument was reshaped until none did.
+
+| site(s) | fix | instrument |
+|---|---|---|
+| `try_guarded` 2, `init_thread_heap` 2 | `Random::next_u32` indexes with `used` or, after a refill, 0 | 15 -> 11, all flat |
+| `Random::refill` | `/dev/urandom` read by a loop that stops on a bad count through `get_mut`, not `read_exact`'s reslice | -> 10 |
+| `schedule_purge` | takes the span's slot pointer, which its caller holds, not the index | -> 9 |
+| `free_local_at` 2, `malloc_aligned_at_slow`, `retire_or_abort`; `update_direct` | `Heap::queue_at`: a bin past `BIN_FULL` aborts (a corrupted page), then indexes | -> 5 -> 0 with the next three; flat |
+| `adopt_segment` | its second slice walk by pointer, like the first | |
+| `commit_claimed_part` | `set_bits` through `get` | |
+| `ensure_init_slow`; `out_fmt` | `val.get(..len)`; `try_with` on its thread-local, and fd 2 written directly on unix (std's stderr lock has a count `expect` and a `RefCell`) | |
+| `page_purge_free_slots` | page-size round-up by mask, not `next_multiple_of` (a `%`) | |
+| default profile: `ABANDONED_HEADS[sp]` twice | `my_subproc` aborts on an id past the table (only valid ids are stored) | 2 -> 0 |
+
+**REFUTED: clamping with `min`.** `bin.min(BIN_FULL)` removes the panic but
+is a `cmov`, which takes no immediate: a `mov` more than the bounds check's
+compare and branch. `aligned` +0.07 Ir/op, `aligned_alloc` +0.06, exactly
+one per `malloc_aligned_at_slow`. Compare-and-abort is the bounds check's own
+two instructions with an abort for its target: 0.00.
+
+**The scan was blind outside fat LTO, twice.** Cargo's default release
+profile is what most users build, and fat LTO had proven two indexes by
+inlining across crates. A first default-profile scan read zero because,
+without LTO, a call into std goes through the GOT (`call *x(%rip)`), so the
+panic's name is not on the line; the new pass's self-test (an export that
+indexes a slice must register) failed, which is what it is for. Resolving the
+GOT slots (their `RELATIVE` addends, named by `nm`) found the two real sites.
+`tools/no-unwind-scan.sh` now runs both passes and fails the default one at
+any count above zero on x86-64 Linux.
+
+**Opt-level matters, so a build script reads it.** Zero at `opt-level` 2 and
+3; `s` 2 sites (`chunk_release_ex`), `z` 5, 1 sixteen. There is no `cfg` for
+the level, so `build.rs` reads `OPT_LEVEL` and `rusty_alloc::NO_UNWIND_PROVEN`
+requires 2 or 3, x86-64 Linux, no debug assertions, default features and no
+`ra_*` cfg. Verified: the probe built at 3 has no `AbortOnUnwind` symbol, at
+`s` it has one. Unseeable: a release profile with `overflow-checks` on.
+
+**The guard, off where proven:** `vec_direct` (`Vec::new_in(RustyAlloc)`)
+50,408,014 -> 49,856,134 (**-27.6 Ir a step, -1.09 %**; the global handle on
+the same work is 50,365,808), `vec_heap` 50,257,789 -> 49,687,662 (**-28.5,
+-1.13 %**). Nothing else moved.
+
 ## Banked
 
 ### 8. Collect-loop double `block_next` — LANDED 2026-08-20

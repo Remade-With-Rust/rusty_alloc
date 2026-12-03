@@ -15,6 +15,15 @@ pub const BIN_COUNT: usize = BIN_FULL + 1;
 /// Direct-table entries: one per small wsize 0..=128 (`MI_PAGES_DIRECT`).
 pub const PAGES_DIRECT: usize = crate::types::SMALL_WSIZE_MAX + 1;
 
+/// A mask every medium bin index passes unchanged: see [`bin`].
+const MEDIUM_BIN_MASK: usize = 63;
+// Every bin a size up to the medium maximum maps to passes the mask: bins
+// grow with size, so the largest is the bound.
+const _: () = assert!(
+    bin(MEDIUM_OBJ_SIZE_MAX) <= MEDIUM_BIN_MASK && MEDIUM_BIN_MASK < BIN_HUGE,
+    "a medium bin no longer fits the mask that bounds it"
+);
+
 /// Map a size to its bin index (`mi_bin`). Sizes above [`MEDIUM_OBJ_SIZE_MAX`]
 /// map to [`BIN_HUGE`], the dedicated-segment path.
 #[inline]
@@ -42,7 +51,15 @@ pub const fn bin(size: usize) -> usize {
         // count and the bin index are both derived from it. Opscan `big`
         // +1.00, `aligned` +0.69, `mixed` +0.72. Leave it as written.
         let b = (usize::BITS - 1 - w.leading_zeros()) as usize;
-        ((b << 2) + ((w >> (b - 2)) & 0x03)) - 3
+        // `& MEDIUM_BIN_MASK`: an identity here (the largest medium bin is
+        // below it, `const` asserted under this function), and the bound LLVM
+        // needs to prove the result below `BIN_COUNT`, which it cannot see
+        // through `leading_zeros` and the `- 3`. Without it every index of
+        // `Heap::pages` by this bin carried a compare and a branch to
+        // `panic_bounds_check`: one of the panic sites an `Allocator` method
+        // can reach, on every medium generic trip (`docs/opps.md`, the
+        // `Allocator` route).
+        (((b << 2) + ((w >> (b - 2)) & 0x03)) - 3) & MEDIUM_BIN_MASK
     }
 }
 
@@ -73,7 +90,10 @@ static SMALL_BIN: [u8; crate::types::SMALL_WSIZE_MAX + 1] = {
 pub fn bin_by_wsize(size: usize, w: usize) -> usize {
     debug_assert_eq!(w, wsize_from_size(size));
     if w <= crate::types::SMALL_WSIZE_MAX {
-        SMALL_BIN[w] as usize
+        // Masked for the same reason as `bin`'s medium arm: a `u8` from a
+        // table could be anything to LLVM, and the two arms meet at one
+        // index of `Heap::pages`, so either arm unbounded kept the check.
+        SMALL_BIN[w] as usize & MEDIUM_BIN_MASK
     } else {
         bin(size)
     }

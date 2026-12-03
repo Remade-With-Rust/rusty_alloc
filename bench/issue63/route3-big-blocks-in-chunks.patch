@@ -1,0 +1,530 @@
+--- a/crates/rusty_alloc/src/arena.rs	2026-12-02 12:55:16.000000000 -0700
++++ b/crates/rusty_alloc/src/arena.rs	2026-12-02 13:30:46.000000000 -0700
+@@ -85,6 +85,12 @@
+     /// Wrapping milliseconds at which the earliest pending chunk falls due; 0
+     /// when none is pending.
+     purge_due_ms: AtomicU32,
++    /// For a free chunk whose `committed` bit is clear: how many OS pages
++    /// from its base are committed all the same. A big block's chunk comes
++    /// back with the pages its block reached still committed
++    /// ([`chunk_release_part`]), and the next tenant commits only what it
++    /// needs past them ([`chunk_claim_part`]). 0 when nothing is known to be.
++    part: [AtomicU32; MAX_CHUNKS],
+ }
+ 
+ /// Milliseconds of `prim::clock_now`, wrapping in `u32`, never 0 (0 marks
+@@ -449,10 +455,146 @@
+ /// chunk-is-zero, chunk-is-committed-in-full); the caller commits whatever it
+ /// touches unless the last is true.
+ pub fn chunk_claim(restrict_id: i32) -> Option<(*mut u8, bool, bool)> {
++    chunk_alloc_ex(restrict_id, false).map(|(p, zero, got)| (p, zero, got == SEGMENT_SIZE))
++}
++
++/// [`chunk_claim`] returning HOW MUCH of the chunk is committed, from its
++/// base: all of it, nothing, or the part its last tenant left
++/// ([`chunk_release_part`]). The caller commits what it touches past that.
++pub fn chunk_claim_part(restrict_id: i32) -> Option<(*mut u8, bool, usize)> {
+     chunk_alloc_ex(restrict_id, false)
+ }
+ 
+-fn chunk_alloc_ex(restrict_id: i32, commit: bool) -> Option<(*mut u8, bool, bool)> {
++/// Claim one chunk for a big block that will reach `want` bytes into it,
++/// choosing by what the free chunks have committed. For a block that is
++/// `growing` (a `realloc` that could not grow in place): the one with the
++/// most, since the block is on its way up. Otherwise: the one with the least
++/// that still covers `want`; failing that, one with nothing committed,
++/// before one with too little, because topping up a smaller chunk takes it
++/// from the block of that size that is about to come back for it, and every
++/// chunk in a mixed loop ratchets up to the largest size. Returns
++/// (chunk, chunk-is-zero, bytes committed from its base, stale), where
++/// `stale` says the chunk had been free for a whole `purge_delay` (or was
++/// never marked pending): what it has beyond `want` is then not part of a
++/// loop that is about to take it back.
++///
++/// First fit by address (as [`chunk_claim`]) hands a 2 MiB block the chunk a
++/// 12 MiB one just left and the 12 MiB block a chunk with 2 MiB committed:
++/// six threads allocating 2, 6 and 12 MiB in a loop committed 164 MiB for
++/// 120 live. Chosen by fit, each takes back a chunk of its own size.
++#[allow(clippy::needless_range_loop)] // indexed scan over a fixed atomic table
++pub fn chunk_claim_fit(
++    restrict_id: i32,
++    want: usize,
++    growing: bool,
++) -> Option<(*mut u8, bool, usize, bool)> {
++    // Higher is better: (class, key).
++    let rank = |have: u32, want: u32| -> (u8, u32) {
++        if growing {
++            (0, have)
++        } else if have >= want {
++            (2, u32::MAX - have)
++        } else if have == 0 {
++            (1, 0)
++        } else {
++            (0, have)
++        }
++    };
++    if crate::FIXED_REGION || (restrict_id < 0 && crate::options::is_enabled(27)) {
++        return None;
++    }
++    let want_pages = want.div_ceil(4096) as u32;
++    let whole = (SEGMENT_SIZE / 4096) as u32;
++    for _ in 0..4 {
++        // (arena, chunk, pages committed); `fits` when that covers `want`.
++        let mut best: Option<(*mut Arena, usize, u32)> = None;
++        let n = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
++        'scan: for id in 0..n {
++            if restrict_id >= 0 && id != restrict_id as usize {
++                continue;
++            }
++            let a = ARENAS[id].load(Ordering::Acquire);
++            if a.is_null() {
++                continue;
++            }
++            // SAFETY: arena descriptors are live for the process.
++            unsafe {
++                if restrict_id < 0 && (*a).exclusive {
++                    continue;
++                }
++                let chunks = (*a).chunks_live.load(Ordering::Acquire);
++                for j in 0..chunks {
++                    let (w, m) = (j / WORD_BITS, (1 as BitWord) << (j % WORD_BITS));
++                    if (*a).used[w].load(Ordering::Acquire) & m != 0 {
++                        continue;
++                    }
++                    let have = if (*a).committed[w].load(Ordering::Acquire) & m != 0 {
++                        whole
++                    } else {
++                        (*a).part[j].load(Ordering::Acquire)
++                    };
++                    let better = match best {
++                        None => true,
++                        Some((_, _, b)) => rank(have, want_pages) > rank(b, want_pages),
++                    };
++                    if better {
++                        best = Some((a, j, have));
++                        if !growing && have == want_pages {
++                            break 'scan;
++                        }
++                    }
++                }
++            }
++        }
++        let Some((a, j, _)) = best else {
++            break;
++        };
++        let (w, m) = (j / WORD_BITS, (1 as BitWord) << (j % WORD_BITS));
++        // SAFETY: live descriptor; chunk `j` is inside it. The claim is the
++        // `used` bit: whoever sets it owns the chunk's record.
++        unsafe {
++            if (*a).used[w].fetch_or(m, Ordering::AcqRel) & m != 0 {
++                continue; // taken since the scan: look again
++            }
++            let have = if (*a).committed[w].load(Ordering::Acquire) & m != 0 {
++                SEGMENT_SIZE
++            } else {
++                (*a).part[j].load(Ordering::Acquire) as usize * 4096
++            };
++            (*a).part[j].store(0, Ordering::Release);
++            let pending = (*a).purge_pending[w].load(Ordering::Acquire) & m != 0;
++            let stale = !pending
++                || now_ms().wrapping_sub((*a).freed_ms[j].load(Ordering::Relaxed)) >= delay_ms();
++            let was_dirty = (*a).dirty[w].fetch_or(m, Ordering::AcqRel) & m != 0;
++            return Some(((*a).base.add(j * SEGMENT_SIZE), !was_dirty, have, stale));
++        }
++    }
++    // Nothing free (or four lost races): the ordinary claim, which reserves
++    // another arena when it must.
++    chunk_alloc_ex(restrict_id, false).map(|(p, zero, got)| (p, zero, got, true))
++}
++
++/// Return one chunk whose first `bytes` bytes are committed and whose rest
++/// is not (`bytes` a multiple of the OS page size, at most the chunk).
++/// `pending` as in [`chunk_release`]. True when the address was an arena's.
++pub fn chunk_release_part(p: *mut u8, bytes: usize, pending: bool) -> bool {
++    let Some((a, off, chunks)) = find_arena(p.addr()) else {
++        return false;
++    };
++    if !off.is_multiple_of(SEGMENT_SIZE) || off / SEGMENT_SIZE >= chunks {
++        return false;
++    }
++    let j = off / SEGMENT_SIZE;
++    // SAFETY: live descriptor; chunk `j` is inside it and still claimed by
++    // the caller, so nothing else reads its record until `chunk_release`
++    // publishes it.
++    unsafe {
++        (*a).part[j].store((bytes.min(SEGMENT_SIZE) / 4096) as u32, Ordering::Release);
++    }
++    chunk_release(p, 1, Some(bytes >= SEGMENT_SIZE), pending)
++}
++
++fn chunk_alloc_ex(restrict_id: i32, commit: bool) -> Option<(*mut u8, bool, usize)> {
+     // No arenas on a one-region target: every segment comes straight from the
+     // region. Folding this here is what removes the registry scan from the
+     // segment-allocation path on a chip.
+@@ -485,7 +627,7 @@
+ fn chunk_alloc_inner(
+     restrict_id: i32,
+     commit: bool,
+-) -> Result<Option<(*mut u8, bool, bool)>, CommitRefused> {
++) -> Result<Option<(*mut u8, bool, usize)>, CommitRefused> {
+     let n = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
+     for id in 0..n {
+         if restrict_id >= 0 && id != restrict_id as usize {
+@@ -534,14 +676,19 @@
+                     let idx = w * WORD_BITS + bit;
+                     // Before the dirty bit: a refused commit leaves the chunk
+                     // untouched, and still zero.
++                    // How much of it is committed: all, or the part its last
++                    // tenant recorded (which a full commit supersedes).
+                     let committed = if commit {
+                         if !commit_claimed(a, idx, 1) {
+                             return Err(CommitRefused);
+                         }
+-                        true
++                        SEGMENT_SIZE
++                    } else if (*a).committed[w].load(Ordering::Acquire) & (1 << bit) != 0 {
++                        SEGMENT_SIZE
+                     } else {
+-                        (*a).committed[w].load(Ordering::Acquire) & (1 << bit) != 0
++                        (*a).part[idx].load(Ordering::Acquire) as usize * 4096
+                     };
++                    (*a).part[idx].store(0, Ordering::Release);
+                     let was_dirty =
+                         (*a).dirty[w].fetch_or(1 << bit, Ordering::AcqRel) & (1 << bit) != 0;
+                     let p = (*a).base.add(idx * SEGMENT_SIZE);
+@@ -901,6 +1048,7 @@
+                     if os::purge(p, SEGMENT_SIZE, decommits).is_ok() {
+                         if decommits {
+                             (*a).committed[w].fetch_and(!m, Ordering::AcqRel);
++                            (*a).part[j].store(0, Ordering::Release);
+                         }
+                         purged += 1;
+                     }
+--- a/crates/rusty_alloc/src/segment.rs	2026-12-02 12:55:16.000000000 -0700
++++ b/crates/rusty_alloc/src/segment.rs	2026-12-02 13:30:48.000000000 -0700
+@@ -641,21 +641,31 @@
+ pub fn segment_alloc_for(arena_id: i32, first: usize) -> Result<*mut Segment, PrimError> {
+     let mut init = (HEADER_SLICES + first).min(SLICES_PER_SEGMENT);
+     let claim = if LAZY_COMMIT {
+-        crate::arena::chunk_claim(arena_id)
++        crate::arena::chunk_claim_part(arena_id)
+     } else {
+-        crate::arena::chunk_alloc(arena_id).map(|(p, zero)| (p, zero, true))
++        crate::arena::chunk_alloc(arena_id).map(|(p, zero)| (p, zero, SEGMENT_SIZE))
+     };
+-    let (ptr_, size, mem_zero, committed) = match claim {
+-        Some((p, zero, committed)) => (p, SEGMENT_SIZE, zero, committed),
++    // `had`: the whole slices already committed from the base, which a chunk
++    // that held a big block brings with it.
++    let (ptr_, size, mem_zero, had) = match claim {
++        Some((p, zero, got)) => (p, SEGMENT_SIZE, zero, got / SEGMENT_SLICE_SIZE),
+         None => {
+             if arena_id >= 0 {
+                 return Err(0); // exclusive-arena heap and its arena is full
+             }
+             let (p, sz, zero) = reserve_backing(SEGMENT_SIZE, !LAZY_COMMIT)?;
+-            (p, sz, zero, !LAZY_COMMIT)
++            (
++                p,
++                sz,
++                zero,
++                if LAZY_COMMIT { 0 } else { SLICES_PER_SEGMENT },
++            )
+         }
+     };
+-    if !committed {
++    let committed = had == SLICES_PER_SEGMENT;
++    if had >= init {
++        init = had;
++    } else {
+         // The header is written next, so it is committed first. On refusal
+         // the memory goes back untouched: its chunk keeps a clear
+         // `committed` bit, a fresh reservation is released whole.
+@@ -1185,6 +1195,65 @@
+     crate::types::MEDIUM_PAGE_SLICES
+ };
+ 
++/// The smallest block that gets a segment of its own, as a huge block does:
++/// 1 MiB, where chunks commit on demand.
++///
++/// A block of this size carved from its thread's segment leaves, when it is
++/// freed, a span only that thread can take back, and until the purge delay
++/// runs out it is committed memory no other thread can use. Measured at the
++/// moment of OpenTTD's peak commit on fast-decomp (issue 63, six threads):
++/// 123 MiB of 403 was such spans, in the five heaps that were not the one
++/// committing a fresh 8 MiB block. A block in its own chunk goes back to the
++/// arena, which every thread allocates from: the next big block, on any
++/// thread, takes that chunk with its pages still committed and resident. It
++/// also grows where it is, up to the chunk ([`huge_grow`]), and leaves no
++/// hole in a segment of pages.
++///
++/// The price is address space: a 32 MiB chunk a block, of which only the
++/// block's pages are committed.
++pub const BIG_BLOCK_MIN: usize = if LAZY_COMMIT {
++    1 << 20
++} else {
++    crate::types::LARGE_OBJ_SIZE_MAX + 1
++};
++
++/// Grow a live block that has a segment of its own to hold `bytes` bytes,
++/// if its reservation has the room: commit what the block now reaches.
++/// Returns whether it did; on false nothing has changed.
++///
++/// # Safety
++/// `page` is the live block's page (slot 1) of the Huge segment `seg`, the
++/// block is not an aligned or guarded placement, and the caller is the
++/// thread that owns `seg`; `bytes` is more than the block's size.
++#[cold]
++pub unsafe fn huge_grow(seg: *mut Segment, page: *mut Page, bytes: usize) -> bool {
++    // SAFETY: caller contract; the range committed lies inside the
++    // segment's reservation.
++    unsafe {
++        let total = (*seg).total_size;
++        let start = (*page).area.addr() - seg.addr();
++        let size = crate::prim::align_up(bytes, SEGMENT_SLICE_SIZE);
++        if size < bytes || size > total - start {
++            return false;
++        }
++        let reach = os::page_align_up(start + size);
++        let have = match (*seg).huge_trim {
++            0 => total,
++            t => t,
++        };
++        if reach > have {
++            if os::commit(seg.cast::<u8>().add(have), reach - have).is_err() {
++                crate::stats::commit_failed();
++                return false;
++            }
++            (*seg).huge_trim = if reach >= total { 0 } else { reach };
++        }
++        (*page).block_size = size;
++        (*page).free_is_zero = false;
++        true
++    }
++}
++
+ /// What [`Page::lazy_end`] holds on a short LARGE span: only that it is
+ /// short. Its committed extent is its `block_size`.
+ const LAZY_LARGE: u8 = u8::MAX;
+@@ -1935,6 +2004,20 @@
+     offset: usize,
+     arena_id: i32,
+ ) -> Result<(*mut Segment, *mut u8), PrimError> {
++    huge_alloc_for(size, align, offset, arena_id, false)
++}
++
++/// [`huge_alloc`] for a caller that knows whether the block is `growing`: a
++/// `realloc` moving a block that could not grow where it was. Such a block
++/// takes the chunk with the most committed and keeps it all; any other takes
++/// the chunk that fits and keeps at most its own size again beyond its reach.
++pub fn huge_alloc_for(
++    size: usize,
++    align: usize,
++    offset: usize,
++    arena_id: i32,
++    growing: bool,
++) -> Result<(*mut Segment, *mut u8), PrimError> {
+     // A garbage alignment is EINVAL, not a `debug_assert!`: this is a safe
+     // `pub fn`, and the mask arithmetic below is only sound for a power of
+     // two. Cold path (dedicated segment), so the two compares are free.
+@@ -1999,7 +2082,50 @@
+     } else {
+         chunk_bytes
+     };
+-    let (bptr, total, mem_zero, committed) =
++    // One chunk, where chunks commit on demand: take the free chunk whose
++    // committed part suits this block (`arena::chunk_claim_fit`), and commit
++    // what the block reaches past that. What the chunk has BEYOND the reach,
++    // where that is a megabyte or more:
++    // - goes back if the chunk had been free for the whole purge delay:
++    //   nothing is about to reuse it;
++    // - is kept by a growing block: a buffer freed and grown again (1 MiB,
++    //   2, 4 ... each round of a loop) takes its chunk back as it left it;
++    // - is kept by any other block up to the block's own size again, and
++    //   goes back past that, so a block never holds more than twice itself.
++    let one = if chunks == 1 && LAZY_COMMIT {
++        let reach = os::page_align_up(reach.max(header));
++        crate::arena::chunk_claim_fit(arena_id, reach, growing)
++    } else {
++        None
++    };
++    let (bptr, total, mem_zero, committed) = if let Some((p, zero, had, stale)) = one {
++        let reach = os::page_align_up(reach.max(header));
++        let mut got = had;
++        if reach > had {
++            // SAFETY: `p` is the base of a chunk this call has claimed.
++            if unsafe { os::commit(p.add(had), reach - had) }.is_err() {
++                crate::stats::commit_failed();
++                let _ = crate::arena::chunk_release_part(p, had, false);
++                return Err(0);
++            }
++            got = reach;
++        } else {
++            let keep = if stale {
++                reach
++            } else if growing {
++                had
++            } else {
++                os::page_align_up(2 * reach).min(had)
++            };
++            if had - keep >= 1 << 20
++                // SAFETY: as above; the range is inside the chunk, past the block.
++                && unsafe { os::decommit(p.add(keep), had - keep) }.is_ok()
++            {
++                got = keep;
++            }
++        }
++        (p, chunk_bytes, zero, got)
++    } else {
+         match crate::arena::chunk_alloc_n_part(arena_id, chunks, reach) {
+             Some((p, zero, got)) => (p, chunk_bytes, zero, got),
+             None => {
+@@ -2009,7 +2135,8 @@
+                 let (p, sz, zero) = reserve_backing(want, true)?;
+                 (p, sz, zero, sz)
+             }
+-        };
++        }
++    };
+     let seg: *mut Segment = bptr.cast();
+     // SAFETY: header scalars fully written below; a recycled chunk's owner
+     // table and the two slots a huge segment uses (0, and 1 for its page) are
+@@ -2085,13 +2212,14 @@
+         // `purged_any` and `huge_trim` make `huge_free` commit that tail
+         // again, and only it, before the chunks are recycled. A refused
+         // decommit changes nothing: the tail stays committed.
+-        if PAGE_LAZY_COMMIT {
++        if LAZY_COMMIT {
+             let used = os::page_align_up(block.addr() - seg.addr() + (*page).block_size);
+             debug_assert!(used <= committed, "a huge block reaches past its commit");
+             if committed < b.size {
+                 (*seg).purged_any = true;
+                 (*seg).huge_trim = committed;
+-            } else if used < b.size
++            } else if PAGE_LAZY_COMMIT
++                && used < b.size
+                 && os::decommit(seg.cast::<u8>().add(used), b.size - used).is_ok()
+             {
+                 (*seg).purged_any = true;
+@@ -2182,6 +2310,27 @@
+         // Part of the run was never committed, so the arena has it marked
+         // uncommitted; the restore below commits it, and the release says so.
+         let was_short = (*seg).huge_trim != 0;
++        // A block in one chunk that never committed all of it: the chunk
++        // goes back as it is, the pages the block reached still committed
++        // and the rest not, for the next big block to take over. Nothing is
++        // committed to give memory back. (A guarded block needs the full
++        // restore below to lift its protection.)
++        if was_short
++            && !(*seg).guarded
++            && (*seg).total_size == SEGMENT_SIZE
++            && crate::arena::owns(seg.cast())
++        {
++            let mut left = (*seg).huge_trim;
++            if delay == 0
++                && crate::options::is_enabled(5)
++                && os::decommit(seg.cast::<u8>(), left).is_ok()
++            {
++                left = 0;
++            }
++            if crate::arena::chunk_release_part(seg.cast(), left, crate::OS_PAGES && delay > 0) {
++                return Ok(());
++            }
++        }
+         if chunked && delay == 0 && crate::arena::owns(seg.cast()) {
+             let base = seg.cast::<u8>().add(HEADER_SLICES * SEGMENT_SLICE_SIZE);
+             let bytes = (*seg).total_size - HEADER_SLICES * SEGMENT_SLICE_SIZE;
+--- a/crates/rusty_alloc/src/heap.rs	2026-12-02 12:55:16.000000000 -0700
++++ b/crates/rusty_alloc/src/heap.rs	2026-12-02 13:30:48.000000000 -0700
+@@ -259,6 +259,10 @@
+     /// When [`Heap::purge_tick`] last looked at this heap's free spans, in
+     /// milliseconds of `prim::clock_now`, wrapping.
+     pub purge_seen_ms: u32,
++    /// The next big block this heap allocates is one `realloc` is moving
++    /// because it could not grow in place (`segment::huge_alloc_for`). Set
++    /// by `realloc`, taken by `Heap::huge_alloc`.
++    pub grow_hint: bool,
+     /// One bit per bin: this heap has carved a page for it
+     /// (`fresh_page`; maintained only under `PAGE_LAZY_COMMIT`).
+     pub bins_seen: u128,
+@@ -337,6 +341,7 @@
+             no_reclaim: false,
+             purge_next: 0,
+             purge_seen_ms: 0,
++            grow_hint: false,
+             bins_seen: 0,
+         }
+     }
+@@ -772,7 +777,9 @@
+             unsafe { self.collect_inner(false, false) };
+         }
+         if size > MEDIUM_OBJ_SIZE_MAX {
+-            let r = if size <= LARGE_OBJ_SIZE_MAX {
++            // A block of a megabyte and more gets a segment of its own
++            // where chunks commit on demand (`segment::BIG_BLOCK_MIN`).
++            let r = if size < segment::BIG_BLOCK_MIN {
+                 self.large_alloc(size)
+             } else {
+                 self.huge_alloc(size, 8, 0)
+@@ -1219,6 +1226,10 @@
+             if self.purge_next != 0 {
+                 self.purge_tick();
+             }
++            // EXPERIMENT v4: chunks returned to the arena and past their delay.
++            if crate::OS_PAGES && crate::options::get(15) > 0 {
++                self.stats.purges += crate::arena::purge_due(false) as u64;
++            }
+             let mut seg = self.segments;
+             while !seg.is_null() {
+                 let was_empty = (*seg).used_pages == 0;
+@@ -1422,7 +1433,12 @@
+     /// an arm taken on requests above 32 MiB (callgrind, per instruction).
+     #[inline(never)]
+     fn huge_alloc(&mut self, size: usize, align: usize, offset: usize) -> (*mut u8, bool) {
+-        match segment::huge_alloc(size, align, offset, self.arena_id) {
++        let growing = core::mem::take(&mut self.grow_hint);
++        let r = segment::huge_alloc_for(size, align, offset, self.arena_id, growing);
++        if crate::OS_PAGES && crate::options::get(15) > 0 {
++            self.stats.purges += crate::arena::purge_due(false) as u64;
++        }
++        match r {
+             Ok((seg, block)) => {
+                 // SAFETY: fresh segment we own; page slot 1 is its block's
+                 // metadata. DELAYED + xheap route remote frees through our
+--- a/crates/rusty_alloc/src/alloc.rs	2026-12-02 12:55:16.000000000 -0700
++++ b/crates/rusty_alloc/src/alloc.rs	2026-12-02 13:30:50.000000000 -0700
+@@ -2523,12 +2523,28 @@
+ unsafe fn large_grows_in_place(seg: *mut Segment, pg: *mut Page, newsize: usize) -> bool {
+     // SAFETY: caller contract.
+     unsafe {
+-        let flags = (*pg).flags.load(Ordering::Relaxed);
+-        flags & (pflags::HAS_ALIGNED | pflags::SINGLE_BLOCK | pflags::HUGE_SEGMENT)
+-            == pflags::SINGLE_BLOCK
+-            && newsize <= crate::types::LARGE_OBJ_SIZE_MAX
+-            && (*seg).thread_id.load(Ordering::Relaxed) == init::thread_id()
+-            && crate::segment::span_grow(seg, pg, newsize)
++        let flags = (*pg).flags.load(Ordering::Relaxed)
++            & (pflags::HAS_ALIGNED | pflags::SINGLE_BLOCK | pflags::HUGE_SEGMENT);
++        if (*seg).thread_id.load(Ordering::Relaxed) != init::thread_id() {
++            return false;
++        }
++        let grew = if flags == pflags::SINGLE_BLOCK | pflags::HUGE_SEGMENT {
++            // A block with a segment of its own grows inside its reservation.
++            crate::segment::huge_grow(seg, pg, newsize)
++        } else {
++            flags == pflags::SINGLE_BLOCK
++                && newsize < crate::segment::BIG_BLOCK_MIN
++                && crate::segment::span_grow(seg, pg, newsize)
++        };
++        // A single-block span that has to move to grow is a buffer on its
++        // way up: tell the big-block allocation that follows.
++        if !grew && flags & pflags::SINGLE_BLOCK != 0 && newsize >= crate::segment::BIG_BLOCK_MIN {
++            let h = my_heap();
++            if !h.is_null() {
++                (*h).grow_hint = true;
++            }
++        }
++        grew
+     }
+ }
+ 

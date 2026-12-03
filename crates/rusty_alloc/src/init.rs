@@ -753,13 +753,13 @@ fn create_heap_uninstalled(tag: i32, allow_destroy: bool, arena_id: i32) -> *mut
         // threads).
         (*(*hb).heap.get()).generic_countdown =
             crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
-        // Per-heap CSPRNG stream (free-list keys, guarded sampling) -- seeded
-        // only where something draws from it. A build with neither `secure`
-        // nor guard pages has no consumer, and seeding still cost the ChaCha
-        // block function plus the splitmix fallback in flash.
-        if crate::RNG_USED {
-            (*(*hb).heap.get()).rng.reseed();
-        }
+        // No per-heap CSPRNG seeding here: the stream (free-list keys under
+        // `secure`, guarded sampling) seeds itself at its first draw
+        // (`Random::refill`). A heap that never draws, which is every heap
+        // of a build without `secure` and with `guarded_max` unset, used to
+        // pay at creation for an `open`, a `read` and a `close` of
+        // `/dev/urandom` and the ChaCha key setup: three system calls and
+        // about 130 instructions at every thread's first allocation.
         // Guarded objects follow the option table (MI_GUARDED-equivalent) --
         // where a guard page can exist at all. `GUARD_PAGES` first, so that on
         // a target without one the option reads fold away with the sampler
@@ -943,8 +943,9 @@ unsafe fn thread_done_one(hb: *mut HeapBox) {
         let h = &mut *(*hb).heap.get();
         // Retire everything that is already dead (also drains delayed once).
         // TEARDOWN variant: must NOT adopt orphans into a heap we are about to
-        // destroy — that was the 0.3.1 segfault.
-        h.collect_for_teardown();
+        // destroy — that was the 0.3.1 segfault. And the THREAD-EXIT one:
+        // every segment below is freed or abandoned, so nothing is scheduled.
+        h.collect_for_thread_exit();
         // Walk remaining segments: transition pages to NEVER, disown, publish.
         let mut seg = h.segments;
         h.segments = ptr::null_mut();
@@ -1272,7 +1273,16 @@ pub fn subproc_add_current_thread(id: usize) {
 }
 
 fn my_subproc() -> usize {
-    SUBPROC.with(|c| c.get())
+    let sp = SUBPROC.with(|c| c.get());
+    // Only a valid id is ever stored (`subproc_add_current_thread`), but the
+    // optimiser cannot see through the thread-local: without LTO every
+    // `ABANDONED_HEADS[sp]` kept a bounds check, a panic path on the allocator
+    // (`tools/no-unwind-scan.sh`, default profile). An abort instead, the
+    // allocator's answer to corrupted state; the same compare and branch.
+    if sp >= MAX_SUBPROCS {
+        crate::abort();
+    }
+    sp
 }
 
 /// `mi_abandoned_visit_blocks`: visit live pages/blocks of a subprocess's
@@ -1332,11 +1342,17 @@ fn abandoned_push(seg: *mut Segment, sp: usize) {
     // touched stays resident for an unbounded time and nothing can reuse it.
     // Done here, before publishing to the list, because this is the last
     // instant the caller still exclusively owns the segment.
-    if crate::options::is_enabled(30) {
-        // SAFETY: still owned by the dying thread; free spans hold no live
-        // blocks, and each purged span is marked so reuse re-commits it.
-        unsafe { crate::segment::purge_free_spans(seg) };
-    }
+    //
+    // Unconditional, as `options` documents for `abandoned_page_purge`. From
+    // 0.3.0 until 2.6.1 this was gated on `options::is_enabled(30)`, which is
+    // `guarded_min` (0 unless guarded sampling is configured), not the purge
+    // option (12): the purge here never ran by default. A dying thread's
+    // spans were purged instead by the forced pass of its teardown collect,
+    // which is gone (`Heap::collect_for_thread_exit`); a segment abandoned
+    // some other way (`heap_delete` adopts instead) kept its pages.
+    // SAFETY: still owned by the dying thread; free spans hold no live
+    // blocks, and each purged span is marked so reuse re-commits it.
+    unsafe { crate::segment::purge_free_spans(seg) };
     abandoned_lock();
     // SAFETY: seg is disowned; its `next` is ours to use as the list link.
     unsafe {
