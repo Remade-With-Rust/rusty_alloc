@@ -158,6 +158,14 @@ from `Heap::new()` instead.
   while a huge block's size was the whole reservation and has been wrong
   since 2.2 made it the size asked for: a 33 MiB block in its 64 MiB of
   chunks was reported 31 MiB above where it is.
+- **An `options::set` racing the first option read could be lost.** The
+  thread that reads an option first parses the environment and writes the
+  whole option table; another thread that called `set` while that pass was
+  running had its value overwritten with the default. The pass now fills
+  only options nobody has set, so an explicit `set` always wins, with the
+  environment still taking precedence over the built-in defaults. Seen as a
+  one-in-five failure of `tests/heaps.rs` on Windows; `get` and `set` are
+  unchanged.
 
 ## [2.6.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.5.0...rusty_alloc-v2.6.0) - 2026-11-13
 

@@ -425,6 +425,24 @@ const DEFAULTS: [i64; OPTION_COUNT] = [
 static VALUES: [AtomicI64; OPTION_COUNT] = [const { AtomicI64::new(i64::MIN) }; OPTION_COUNT];
 static ENV_PARSED: AtomicBool = AtomicBool::new(false);
 
+/// Fill an option's `slot` with `v` during the start-up pass, unless it was
+/// [`set`] meanwhile. Takes the slot, not an index, so it has no bounds check
+/// of its own: callers index inside loops over the table's own length.
+///
+/// The pass runs on whichever thread reads an option first, AFTER the
+/// `ENV_PARSED` swap, so other threads already take the fast path and may
+/// [`set`] an option while the pass is still writing the table. A plain store
+/// here overwrote that `set`: a test that lowered `generic_collect` to 8 got
+/// the default 10,000 back about one run in five on Windows
+/// (`tests/heaps.rs`, `generic_collect_fires_on_its_own`), because a
+/// neighbouring test's first option read was running the pass. Filling only
+/// the `i64::MIN` sentinel keeps the pass's precedence (environment first,
+/// then the defaults fill what is left) and lets an explicit `set` win
+/// whenever it lands. Cold path only: `get` and `set` are unchanged.
+fn fill(slot: &AtomicI64, v: i64) {
+    let _ = slot.compare_exchange(i64::MIN, v, Ordering::AcqRel, Ordering::Acquire);
+}
+
 /// Parse the environment once. The common case — every call after the first —
 /// is one plain load and a branch, inlined into the caller.
 ///
@@ -452,9 +470,6 @@ fn ensure_init_slow() {
     // the no_std option story (P3 of `docs/plans/small-metal.md`, §2.5). This
     // is deletion, not a port: there is nothing to read, so the environment
     // pass does not exist rather than existing and returning nothing.
-    for i in 0..OPTION_COUNT {
-        VALUES[i].store(DEFAULTS[i], Ordering::Release);
-    }
     // ...and neither has `wasm32-unknown-unknown`. `std::env::var` there is a
     // stub that always fails, so the pass used to format 76 strings, allocate
     // 76 `String`s and read an environment that cannot exist — on every
@@ -473,6 +488,11 @@ fn ensure_init_slow() {
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
     env::pass();
+    // The defaults take every slot the environment left unset and no
+    // concurrent `set` has claimed (see `fill`).
+    for (slot, &d) in VALUES.iter().zip(DEFAULTS.iter()) {
+        fill(slot, d);
+    }
 }
 
 /// The environment pass, and why it owns no memory.
@@ -496,8 +516,6 @@ fn ensure_init_slow() {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod env {
-    use core::sync::atomic::Ordering;
-
     use super::{OPTION_COUNT, OPTION_NAMES, VALUES};
 
     /// Longest option name: the key buffer is sized by the table, not by hand.
@@ -569,7 +587,7 @@ mod env {
             let got =
                 unsafe { copy_value(rusty[i], &mut val).or_else(|| copy_value(mi[i], &mut val)) };
             if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
-                VALUES[i].store(v, Ordering::Release);
+                super::fill(&VALUES[i], v);
             }
         }
     }
@@ -641,7 +659,7 @@ mod env {
                 lookup(&key[..n], &mut val)
             });
             if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
-                VALUES[i].store(v, Ordering::Release);
+                super::fill(&VALUES[i], v);
             }
         }
     }
