@@ -10,7 +10,15 @@ all-features = true
 # until triaged; ignores must carry a dated reason here.
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # 2026-12-03: upstream yanked every pin-project-lite 0.2.x before 0.2.19
+    # (published 2026-12-02), which `global-min-publish-age = "3 days"` in
+    # .cargo/config.toml refuses until 2026-12-05. It reaches the graph only
+    # through loom -> tracing, a dev-dependency, so no shipped artifact links
+    # it. Remove this entry and `cargo update -p pin-project-lite` once 0.2.19
+    # is three days old.
+    { crate = "pin-project-lite@0.2.17", reason = "yanked; dev-only via loom; 0.2.19 under the 3-day publish-age floor until 2026-12-05" },
+]
 
 [licenses]
 version = 2

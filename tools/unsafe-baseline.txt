@@ -1,9 +1,9 @@
-   194  crates/rusty_alloc/src/alloc.rs
-    24  crates/rusty_alloc/src/arena.rs
-    82  crates/rusty_alloc/src/heap.rs
+   201  crates/rusty_alloc/src/alloc.rs
+    26  crates/rusty_alloc/src/arena.rs
+    88  crates/rusty_alloc/src/heap.rs
     44  crates/rusty_alloc/src/init.rs
      2  crates/rusty_alloc/src/lib.rs
-    17  crates/rusty_alloc/src/options.rs
+    18  crates/rusty_alloc/src/options.rs
     16  crates/rusty_alloc/src/os.rs
     57  crates/rusty_alloc/src/page.rs
     37  crates/rusty_alloc/src/prim/fixed.rs
@@ -13,7 +13,7 @@
      6  crates/rusty_alloc/src/prim/wasm.rs
     36  crates/rusty_alloc/src/prim/windows.rs
      2  crates/rusty_alloc/src/random.rs
-   105  crates/rusty_alloc/src/segment.rs
+   156  crates/rusty_alloc/src/segment.rs
      8  crates/rusty_alloc/src/shared_light.rs
      3  crates/rusty_alloc/src/stats.rs
     38  crates/rusty_alloc_api/src/allocator.rs

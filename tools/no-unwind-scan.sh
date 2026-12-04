@@ -12,9 +12,12 @@
 # None can fire while the allocator's state is intact. Each is still a path
 # the guard has to cover, and an instruction or two on the way past it.
 #
-# So the count may only go down. At zero the guard has nothing left to guard
-# and can be removed, which is worth 27.6 instructions per step of collection
-# work on `Vec::new_in(RustyAlloc)` (`docs/opps.md`).
+# The count reached zero on 2026-12-02, and the guard is now OFF where this
+# scan proves the build (`rusty_alloc::NO_UNWIND_PROVEN`: x86-64 Linux, no
+# debug assertions, opt-level 2 or 3, default features), worth 27.6
+# instructions per step on `Vec::new_in(RustyAlloc)` (`docs/opps.md`). So on
+# that host zero is a hard gate, in both passes below: a site that comes back
+# is a path on which an `Allocator` method would unwind with no guard.
 #
 # How it is measured: `tools/unwind-probe` exports one function per method of
 # both impls and links them with fat LTO into a single module. What is in that
@@ -112,6 +115,58 @@ cur=$(mktemp); census "$f" > "$cur"
 cur_total=$(awk '{s+=$1} END{print s+0}' "$cur")
 echo "  panic sites in the allocator's own functions: $cur_total, in $(wc -l < "$cur") places"
 echo
+
+# The same count in the shape most users ship: Cargo's DEFAULT release
+# profile, no LTO, sixteen codegen units. A bound the optimiser proved only by
+# inlining across crates under fat LTO would come back here. Read from the
+# linked object (`objdump`), where `--gc-sections` has dropped what the
+# exports cannot reach. `rusty_alloc::NO_UNWIND_PROVEN` drops the guard on
+# x86-64 Linux, so on that host this count must be zero, not just no worse.
+default_scan() { # extra cargo args... -> census of the linked .so
+  local dir="$CARGO_TARGET_DIR-default"
+  ( cd "$probe" && CARGO_TARGET_DIR="$dir" CARGO_PROFILE_RELEASE_LTO=false \
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -q --release "$@" ) >&2 || return 1
+  local so="$dir/release/libunwind_probe.so"
+  # Without LTO a call into std goes through the GOT (`call *0x..(%rip)  # slot`),
+  # so the callee is named only by the slot's dynamic relocation. Each such
+  # call line gets the relocation's symbol appended before matching; the
+  # self-test above is what caught a pattern that looked only at the line.
+  # A slot holds either a symbol (`GLOB_DAT`) or, for a function defined in
+  # the object itself, a `RELATIVE` addend that is its address (named by `nm`).
+  { nm --defined-only "$so" | awk 'NF == 3 { a = $1; sub(/^0+/, "", a); print "SYM", a, $3 }'
+    objdump -R "$so" | awk '$2 ~ /GLOB_DAT|JUMP_SLOT/ { print "GOT", $1, $3 }
+      $2 ~ /RELATIVE/ { v = $3; sub(/^\*ABS\*\+0x/, "", v); print "REL", $1, v }'
+    objdump -d --no-show-raw-insn "$so"; } | awk -v pat="$PAT" -v not="$NOT" '
+    $1 == "SYM" { name[$2] = $3; next }
+    $1 == "GOT" { a = $2; sub(/^0+/, "", a); got[a] = $3; next }
+    $1 == "REL" { a = $2; sub(/^0+/, "", a); v = $3; sub(/^0+/, "", v); if (v in name) got[a] = name[v]; next }
+    /\(%rip\)/ && /# [0-9a-f]+ </ { a = $0; sub(/.*# /, "", a); sub(/ .*/, "", a); if (a in got) $0 = $0 " " got[a] }
+    /^[0-9a-f]+ <.*>:$/ { sym = $2; gsub(/[<>:]/, "", sym) }
+    /call|jmp/ && $0 ~ pat && $0 !~ not &&
+    (sym ~ /rusty_alloc/ || sym ~ /^probe_(global|heap|selftest)_/) && sym !~ /AbortOnUnwind/ {
+      t = $NF; gsub(/[<>]/, "", t); sub(/@.*$/, "", t); c[sym " -> " t]++
+    }
+    END { for (k in c) printf "%4d  %s\n", c[k], k }
+  ' | sed -E 's/Cs[0-9A-Za-z]+_//g' | sort -k2
+}
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v objdump >/dev/null; then
+  echo "=== the same methods, Cargo's default release profile (no LTO, 16 units) ==="
+  st=$(default_scan --features selftest) || { echo "DEFAULT-PROFILE BUILD FAILED"; exit 1; }
+  if ! grep -q 'probe_selftest_can_panic' <<<"$st"; then
+    echo "  *** the default-profile pattern is blind: no site in the self-test export ***"
+    exit 1
+  fi
+  dflt=$(default_scan) || { echo "DEFAULT-PROFILE BUILD FAILED"; exit 1; }
+  dflt_total=$(awk '{s+=$1} END{print s+0}' <<<"$dflt")
+  echo "  self-test fires; panic sites in the allocator's own functions: $dflt_total"
+  if [ "$mode" != "--update" ] && [ "$dflt_total" -gt 0 ]; then
+    echo "$dflt"
+    echo "NO-UNWIND DEFAULT PROFILE FAILED: $dflt_total sites, and the guard is off on this target"
+    echo "(rusty_alloc::NO_UNWIND_PROVEN). Make each index provable without LTO, as above."
+    exit 1
+  fi
+  echo
+fi
 
 host="$(rustc -vV | awk '/^host:/ {print $2}')"
 if [ "$mode" = "--update" ]; then

@@ -230,6 +230,62 @@ run_case "a destroyable heap does not adopt in a collect" \
   's/if reclaim && !self\.no_reclaim \{/if reclaim {/' \
   "--test destroy_no_adopt -- --test-threads=1"
 
+# --- what a segment commits, and when it gives memory back (issue 63) --------
+# Taking part of a purged free span commits the part taken; the remainder must
+# go on saying it is purged, or it is handed out unbacked later.
+run_case "the remainder of a purged span stays purged" \
+  "crates/rusty_alloc/src/segment.rs" \
+  's/\(\*rest\)\.purged = was_purged;/(*rest).purged = false;/' \
+  "--lib commit_footprint_tests::taking_part_of_a_purged_span_commits_only_what_is_taken"
+
+# A resident span that merges with a purged neighbour is flagged for re-commit
+# and must still be purged when its delay runs out.
+run_case "a resident span merged with a purged one is still a purge candidate" \
+  "crates/rusty_alloc/src/segment.rs" \
+  's/if \(!\(\*s\)\.purged \|\| \(\*s\)\.partly\) && len >= PURGE_MIN_SLICES \{(\n\s*\/\/ Milliseconds)/if !(*s).purged && len >= PURGE_MIN_SLICES {$1/' \
+  "--lib commit_footprint_tests::a_resident_span_merged_with_a_purged_one_is_purged_later"
+
+# A due purge runs when the heap next carves a span, not only on another large
+# free in the same segment; and only on what it has seen free for a delay.
+run_case "a heap purges what it has seen free for a delay when it carves a span" \
+  "crates/rusty_alloc/src/heap.rs" \
+  's/if self\.purge_next != 0 \{\n                self\.purge_tick\(\);\n            \}//' \
+  "--lib commit_footprint_tests::a_heap_purges_what_it_has_seen_free_for_a_delay"
+
+run_case "a heap does not purge what it first sees free" \
+  "crates/rusty_alloc/src/heap.rs" \
+  's/self\.stats\.purges \+= segment::purge_aged\(s, now, since\) as u64;/self.stats.purges += segment::purge_aged(s, now, 0) as u64;/' \
+  "--lib commit_footprint_tests::a_loop_that_pauses_and_reuses_purges_nothing"
+
+# A large block grows where it is when the cursor or a free span follows it,
+# and only at the hands of the thread that owns its segment.
+run_case "realloc grows a large block in place"   "crates/rusty_alloc/src/alloc.rs"   's/&& crate::segment::span_grow\(seg, pg, newsize\)/\&\& false/'   "--lib commit_footprint_tests::realloc_grows_a_large_block_where_it_is"
+
+run_case "only the owning thread grows a large block in place"   "crates/rusty_alloc/src/alloc.rs"   's/&& \(\*seg\)\.thread_id\.load\(Ordering::Relaxed\) == init::thread_id\(\)
+\s*&& crate::segment::span_grow/\&\& crate::segment::span_grow/'   "--lib commit_footprint_tests::realloc_from_another_thread_moves_a_large_block"
+
+# --- the optimization round after issue 63 ----------------------------------
+# An abandoned segment's free spans are purged unconditionally (the gate read
+# the wrong option index from 0.3.0 to 2.6.1, and never ran by default).
+run_case "an abandoned segment has its free spans purged" \
+  "crates/rusty_alloc/src/init.rs" \
+  's/    unsafe \{ crate::segment::purge_free_spans\(seg\) \};/    if crate::options::is_enabled(30) {\n        unsafe { crate::segment::purge_free_spans(seg) };\n    }/' \
+  "--test abandon_purge"
+
+# A span purged by a decommit reads as zero; one that merges a written span
+# from the right into it must not.
+run_case "a written span merged into a zero one is not zero" \
+  "crates/rusty_alloc/src/segment.rs" \
+  's/                \(\*lstart\)\.free_is_zero = false;\n//' \
+  "--lib commit_footprint_tests::a_decommitted_span_is_reported_zero_and_is"
+
+# The realloc leaf's 65..=128-byte arm copies the whole block (x86-64 Linux,
+# where the leaf exists; the same test passes trivially elsewhere).
+run_case "the realloc leaf's 128-byte arm keeps every byte" \
+  "crates/rusty_alloc/src/alloc.rs" \
+  's/core::ptr::copy_nonoverlapping\(p\.add\(copy - 64\), np\.add\(copy - 64\), 64\);\n                \} else \{\n                    copy_small\(p, np, copy\);\n                \}\n                stat_realloc\(false\);\n                return free_moved\(p, pg, np\);\n            \}\n        \}\n        realloc_move_out/core::ptr::copy_nonoverlapping(p.add(copy - 65), np.add(copy - 65), 64);\n                } else {\n                    copy_small(p, np, copy);\n                }\n                stat_realloc(false);\n                return free_moved(p, pg, np);\n            }\n        }\n        realloc_move_out/' \
+  "--release --test alloc_core realloc_keeps_every_byte"
+
 echo
 if ((fail > 0)); then
   echo "GATE SELFTEST FAILED: $fail of $((pass + fail)) gates did not fire."

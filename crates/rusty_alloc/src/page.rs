@@ -453,13 +453,28 @@ pub struct Page {
     /// Written only by the owning thread; read by any thread, hence atomic.
     /// Measured: 6 -> 3 instructions on every local free (census 4, vein 1).
     pub owner_plain: OwnerWord,
-    /// The un-extended tail AND current free list are known zero.
+    /// The un-extended tail AND current free list are known zero. On a FREE
+    /// span's slot: the whole span reads as zero (it was decommitted whole
+    /// and nothing has written it since), so a block carved from it needs
+    /// no zeroing (`segment::span_alloc`).
     pub free_is_zero: bool,
     /// This span's memory was PURGED (decommitted/reset) while free. It must
     /// be re-committed before reuse — on Windows a decommitted range faults
     /// on touch (Linux MADV_DONTNEED does not, which is exactly why this was
     /// a Windows-only access violation until the recommit landed).
     pub purged: bool,
+    /// On a FREE span flagged [`Page::purged`]: some of it may still be
+    /// committed (a merge of purged and resident parts, or a page freed
+    /// before it was committed whole), so it is still a purge candidate.
+    /// Never set without `purged`; false on a live span.
+    pub partly: bool,
+    /// On a LIVE span carved under [`crate::segment::PAGE_LAZY_COMMIT`]: how
+    /// much of it is committed, counted from its start in
+    /// [`crate::segment::LAZY_UNIT`]s (16 KiB), when that is less than all of
+    /// it; 0 = the whole span is committed. Only a small or medium page is
+    /// ever carved short, and [`page_extend`] commits the rest as the page's
+    /// carved blocks reach it.
+    pub lazy_end: u8,
     /// Owning heap's tag (`mi_heap_new_ex`) — survives abandonment so
     /// `mi_abandoned_visit_blocks` can filter (upstream stores it on the page
     /// for the same reason).
@@ -578,6 +593,8 @@ impl Page {
             owner_plain: OwnerWord::new(0),
             free_is_zero: false,
             purged: false,
+            partly: false,
+            lazy_end: 0,
             heap_tag: 0,
             #[cfg(feature = "secure")]
             keys: [0; 2],
@@ -1568,6 +1585,48 @@ pub unsafe fn page_extend_inline(page: *mut Page, area: *mut u8) {
         // short thread carved twice what it used.
         let take =
             ((reserved >> span_shift).max(MIN_EXTEND).max(capacity)).min(reserved - capacity);
+        // A page committed as it fills (`segment::PAGE_LAZY_COMMIT`).
+        let take = if crate::segment::PAGE_LAZY_COMMIT && (*page).lazy_end != 0 {
+            // One slice of blocks a trip, and at least one block. The batch
+            // rule above links four blocks at least and doubles, which for a
+            // 40 KiB class is 160 KiB carved, and so committed, for the
+            // page's first block: on fast-decomp, medium pages held 6.3 MiB
+            // of carved blocks for 3.2 MiB requested (issue 63). A slice is
+            // `reserved / slice_count` blocks, and the span is a power of two
+            // of slices, so this is a shift.
+            //
+            // A small page (one slice) carves a unit of blocks a trip, a
+            // quarter of its `reserved`, for the same reason.
+            let small = (*page).slice_count == 1;
+            let chunk = if small {
+                reserved >> 2
+            } else {
+                reserved >> (*page).slice_count.trailing_zeros()
+            };
+            let take = take.min(chunk.max(1));
+            // Back the blocks about to be linked. The first trip never needs
+            // to: a medium block is at most a slice (`MEDIUM_OBJ_SIZE_MAX`),
+            // a small one at most half a unit, and a lazily carved span has
+            // its first slice or unit. That is what lets `fresh_page`'s
+            // caller pop without looking. A refusal leaves the page as it
+            // was, with no free block, and the caller treats it as it treats
+            // a full page.
+            let end = (capacity + take) * bsize;
+            let first = if small {
+                crate::segment::LAZY_UNIT
+            } else {
+                crate::types::SEGMENT_SLICE_SIZE
+            };
+            debug_assert!(capacity != 0 || end <= first);
+            if end > (*page).lazy_end as usize * crate::segment::LAZY_UNIT
+                && !crate::segment::page_commit_to(page, end)
+            {
+                return;
+            }
+            take
+        } else {
+            take
+        };
         let start = area.add(capacity * bsize);
         // Link the fresh blocks in address order.
         //
@@ -1656,7 +1715,7 @@ pub unsafe fn page_purge_free_slots(
                         }
                     };
                     if due {
-                        let start = (addr + 3 * core::mem::size_of::<usize>()).next_multiple_of(ps);
+                        let start = (addr + 3 * core::mem::size_of::<usize>() + ps - 1) & !(ps - 1);
                         let end = (addr + bsize) & !(ps - 1);
                         if end > start
                             && crate::os::discard(

@@ -469,3 +469,79 @@ fn realloc_storm() {
         }
     }
 }
+
+/// Every copy length a moving `realloc` makes in line (up to 128 bytes, the
+/// leaf's ladder and its 65..=128 arm) and the first lengths past it keep
+/// every byte, growing and shrinking, with a pattern that differs per byte so
+/// a copy that overlaps wrongly or stops short is seen.
+#[test]
+fn realloc_keeps_every_byte_for_every_short_copy_length() {
+    for len in 1..=160usize {
+        // SAFETY: each block is written within the size it was allocated
+        // with, read within the size realloc kept, and freed once.
+        unsafe {
+            let p = malloc(len);
+            assert!(!p.is_null());
+            for i in 0..len {
+                p.add(i)
+                    .write((i as u8).wrapping_mul(31).wrapping_add(len as u8));
+            }
+            // Growth: the whole old block is the copy.
+            let q = realloc(p, 2 * len + 200);
+            assert!(!q.is_null());
+            for i in 0..len {
+                assert_eq!(
+                    q.add(i).read(),
+                    (i as u8).wrapping_mul(31).wrapping_add(len as u8),
+                    "grow from {len}: byte {i}"
+                );
+            }
+            // Shrink below half: the new size is the copy.
+            let keep = len.div_ceil(4);
+            let r = realloc(q, keep);
+            assert!(!r.is_null());
+            for i in 0..keep {
+                assert_eq!(
+                    r.add(i).read(),
+                    (i as u8).wrapping_mul(31).wrapping_add(len as u8),
+                    "shrink from {len} to {keep}: byte {i}"
+                );
+            }
+            free(r);
+        }
+    }
+}
+
+/// The same through a first-class heap's realloc (`heap_realloc_fast`, the
+/// route `Vec::new_in(&heap)` grows through), which has a leaf of its own.
+#[test]
+fn heap_realloc_keeps_every_byte_for_every_short_copy_length() {
+    let h = rusty_alloc::init::create_heap(0, true, -1);
+    for len in 1..=160usize {
+        // SAFETY: the heap is this thread's; blocks are written and read
+        // within their sizes and die with the heap.
+        unsafe {
+            let p = rusty_alloc::alloc::heap_malloc(h, len);
+            assert!(!p.is_null());
+            for i in 0..len {
+                p.add(i)
+                    .write((i as u8).wrapping_mul(37).wrapping_add(len as u8));
+            }
+            let q = rusty_alloc::alloc::heap_realloc_fast(
+                h,
+                core::ptr::NonNull::new(p).expect("live"),
+                2 * len + 200,
+            );
+            assert!(!q.is_null());
+            for i in 0..len {
+                assert_eq!(
+                    q.add(i).read(),
+                    (i as u8).wrapping_mul(37).wrapping_add(len as u8),
+                    "heap grow from {len}: byte {i}"
+                );
+            }
+        }
+    }
+    // SAFETY: nothing of the heap is used after this.
+    unsafe { rusty_alloc::init::heap_destroy(h) };
+}

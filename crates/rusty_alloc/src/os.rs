@@ -256,7 +256,12 @@ pub unsafe fn commit(ptr: *mut u8, size: usize) -> Result<bool, PrimError> {
         return Err(test_hooks::INJECTED);
     }
     // SAFETY: forwarded contract.
-    unsafe { prim::commit(ptr, page_align_up(size)) }
+    let r = unsafe { prim::commit(ptr, page_align_up(size)) };
+    #[cfg(all(test, feature = "std"))]
+    if r.is_ok() {
+        test_hooks::count_commit(page_align_up(size));
+    }
+    r
 }
 
 /// Test-only fault injection: make this thread's next `n` commits fail, the
@@ -271,7 +276,17 @@ pub(crate) mod test_hooks {
 
     std::thread_local! {
         static FAIL_COMMITS: Cell<usize> = const { Cell::new(0) };
+        static COMMITTED: Cell<usize> = const { Cell::new(0) };
         static FAIL_PURGES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Bytes this thread has committed through [`super::commit`], ever.
+    pub fn committed_bytes() -> usize {
+        COMMITTED.with(Cell::get)
+    }
+
+    pub(super) fn count_commit(bytes: usize) {
+        COMMITTED.with(|c| c.set(c.get() + bytes));
     }
 
     /// Fail this thread's next `n` purges.

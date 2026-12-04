@@ -17,7 +17,7 @@
 //! |---|---|
 //! | `show_errors` (0) | print error codes to stderr when no error hook is registered |
 //! | `purge_decommits` (5) | purge by decommit (on) or by reset (off) |
-//! | `purge_delay` (15) | milliseconds a freed span of at least `MEDIUM_PAGE_SLICES` slices, or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
+//! | `purge_delay` (15) | milliseconds a freed span of at least two slices (128 KiB), or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
 //! | `arena_reserve` (23) | size of the arena reservation (KiB) |
 //! | `disallow_arena_alloc` (27) | never place segments in the arena |
 //! | `guarded_min` / `guarded_max` (30, 31) | size bounds for guard-page sampling |
@@ -425,6 +425,24 @@ const DEFAULTS: [i64; OPTION_COUNT] = [
 static VALUES: [AtomicI64; OPTION_COUNT] = [const { AtomicI64::new(i64::MIN) }; OPTION_COUNT];
 static ENV_PARSED: AtomicBool = AtomicBool::new(false);
 
+/// Fill an option's `slot` with `v` during the start-up pass, unless it was
+/// [`set`] meanwhile. Takes the slot, not an index, so it has no bounds check
+/// of its own: callers index inside loops over the table's own length.
+///
+/// The pass runs on whichever thread reads an option first, AFTER the
+/// `ENV_PARSED` swap, so other threads already take the fast path and may
+/// [`set`] an option while the pass is still writing the table. A plain store
+/// here overwrote that `set`: a test that lowered `generic_collect` to 8 got
+/// the default 10,000 back about one run in five on Windows
+/// (`tests/heaps.rs`, `generic_collect_fires_on_its_own`), because a
+/// neighbouring test's first option read was running the pass. Filling only
+/// the `i64::MIN` sentinel keeps the pass's precedence (environment first,
+/// then the defaults fill what is left) and lets an explicit `set` win
+/// whenever it lands. Cold path only: `get` and `set` are unchanged.
+fn fill(slot: &AtomicI64, v: i64) {
+    let _ = slot.compare_exchange(i64::MIN, v, Ordering::AcqRel, Ordering::Acquire);
+}
+
 /// Parse the environment once. The common case — every call after the first —
 /// is one plain load and a branch, inlined into the caller.
 ///
@@ -452,9 +470,6 @@ fn ensure_init_slow() {
     // the no_std option story (P3 of `docs/plans/small-metal.md`, §2.5). This
     // is deletion, not a port: there is nothing to read, so the environment
     // pass does not exist rather than existing and returning nothing.
-    for i in 0..OPTION_COUNT {
-        VALUES[i].store(DEFAULTS[i], Ordering::Release);
-    }
     // ...and neither has `wasm32-unknown-unknown`. `std::env::var` there is a
     // stub that always fails, so the pass used to format 76 strings, allocate
     // 76 `String`s and read an environment that cannot exist — on every
@@ -473,6 +488,11 @@ fn ensure_init_slow() {
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
     env::pass();
+    // The defaults take every slot the environment left unset and no
+    // concurrent `set` has claimed (see `fill`).
+    for (slot, &d) in VALUES.iter().zip(DEFAULTS.iter()) {
+        fill(slot, d);
+    }
 }
 
 /// The environment pass, and why it owns no memory.
@@ -496,8 +516,6 @@ fn ensure_init_slow() {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod env {
-    use core::sync::atomic::Ordering;
-
     use super::{OPTION_COUNT, OPTION_NAMES, VALUES};
 
     /// Longest option name: the key buffer is sized by the table, not by hand.
@@ -568,8 +586,8 @@ mod env {
             // SAFETY: each non-null entry points at a NUL-terminated value.
             let got =
                 unsafe { copy_value(rusty[i], &mut val).or_else(|| copy_value(mi[i], &mut val)) };
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
-                VALUES[i].store(v, Ordering::Release);
+            if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
+                super::fill(&VALUES[i], v);
             }
         }
     }
@@ -640,8 +658,8 @@ mod env {
                 let n = build_key(&mut key, b"MIMALLOC_", name);
                 lookup(&key[..n], &mut val)
             });
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
-                VALUES[i].store(v, Ordering::Release);
+            if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
+                super::fill(&VALUES[i], v);
             }
         }
     }
@@ -947,19 +965,19 @@ pub fn out_fmt(msg: &str) {
         // of wasm that this one interpolation of an ALREADY-`&str` argument
         // pulled into every build. Bytes to a writer need none of it.
         #[cfg(feature = "std")]
-        {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(msg.as_bytes());
-        }
+        write_stderr(msg.as_bytes());
         return;
     }
     // A hook that calls `out_fmt` again recurses until the stack dies
     // (OH-rusty_alloc-24).
-    if IN_OUTPUT.with(|c| c.get()) {
+    // `try_with`: `with` panics once the thread's locals are gone, and a hook
+    // may be called that late; there the call is dropped.
+    if IN_OUTPUT.try_with(|c| c.replace(true)).unwrap_or(true) {
         return;
     }
-    IN_OUTPUT.with(|c| c.set(true));
-    let _clear = HookExit(|| IN_OUTPUT.with(|c| c.set(false)));
+    let _clear = HookExit(|| {
+        let _ = IN_OUTPUT.try_with(|c| c.set(false));
+    });
     // NUL-terminate on the stack for the C hook (bounded copy).
     let bytes = msg.as_bytes();
     let mut buf = [0u8; 512];
@@ -971,6 +989,42 @@ pub fn out_fmt(msg: &str) {
         let fun: OutputFun = core::mem::transmute::<*mut c_void, OutputFun>(f);
         fun(buf.as_ptr().cast(), a);
     }
+}
+
+/// `bytes` to standard error, best effort.
+///
+/// On unix straight to fd 2, not through `std::io::stderr()`: its reentrant
+/// lock and `write_all` carry panics (a lock-count `expect`, a `RefCell`
+/// borrow, a reslice by the returned count) that an `Allocator` method may
+/// not reach (`tools/no-unwind-scan.sh`). Stderr is unbuffered either way, so
+/// the bytes are the same; only the lock is gone, and these are whole lines
+/// written in one call.
+#[cfg(all(unix, feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    // SAFETY: fd 2 is the process's standard error; `ManuallyDrop` keeps the
+    // `File` from closing it.
+    let f = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let mut done = 0usize;
+    while let Some(rest) = bytes.get(done..) {
+        if rest.is_empty() {
+            return;
+        }
+        match (&*f).write(rest) {
+            Ok(0) => return,
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// `bytes` to standard error, best effort.
+#[cfg(all(not(unix), feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(bytes);
 }
 
 /// `"rusty_alloc: error <n>\n"` into `buf`, without a formatter.
