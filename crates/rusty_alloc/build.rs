@@ -13,6 +13,8 @@
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(ra_opt_scanned)");
+    println!("cargo::rustc-check-cfg=cfg(ra_os_census)");
+    println!("cargo::rustc-check-cfg=cfg(ra_no_virtual_alloc2)");
     println!("cargo::rerun-if-env-changed=OPT_LEVEL");
     println!("cargo::rerun-if-changed=build.rs");
     if matches!(std::env::var("OPT_LEVEL").as_deref(), Ok("2" | "3")) {

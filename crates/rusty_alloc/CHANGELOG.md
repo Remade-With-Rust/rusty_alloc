@@ -40,6 +40,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   teardown (a segfault in one run in ten), fixed above by the FLS callback's
   check against the live heap (`tests/thread_done_then_exit.rs`).
 
+### Performance
+
+- **Windows: a process's first allocation makes 6 system calls, not 84 to
+  88.** The options are read in one walk of the environment block instead
+  of 76 `GetEnvironmentVariableA` calls (same answers, held to them by a
+  test); the 1 GiB arena is one reservation instead of up to five, the same
+  count every run; the large-page size is asked only when something reads
+  it; the first arena descriptor and the first heap box are static storage
+  (also on Linux and macOS, one `mmap` each), which charges no more commit
+  than the pages they had.
+- **Windows: huge blocks stop committing and decommitting memory nothing
+  touches.** A freed huge block went back to its arena with its untouched
+  tail committed again, given back at the next allocation, and protection
+  was reset on every free: a 40 MiB alloc/free loop made 150 calls in 50
+  rounds, now 1. A freed block also holds that tail's commit no longer.
+- **Windows: a huge block bigger than an arena takes one reservation.** It
+  reserved a fresh 1 GiB arena it could not fit in on every allocation (also
+  on Linux and macOS), taking one of the 32 arena slots for good, then an
+  aligned reservation by luck or by a five-call dance. Now no arena, and
+  `VirtualAlloc2` with an alignment requirement where Windows has it (10
+  1803 and later; looked up at run time, so older Windows still loads).
+  Three 2 GiB blocks: 16 to 24 calls, now 7. Measured with an OS-call census
+  (`--cfg ra_os_census`, `bench/os-census.sh`); `docs/plans/windows-veins.md`
+  has every count.
+
 ## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.6.0...rusty_alloc-v2.7.0) - 2026-12-02
 
 ### Semver note (read before upgrading)

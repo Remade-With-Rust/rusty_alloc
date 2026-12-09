@@ -35,7 +35,9 @@ const fn slice_fits_os_page(page: usize) -> bool {
 }
 
 fn config_init() {
-    let cfg = prim::mem_init();
+    // `large_page_size` may come back deferred (= the uninit MAX below): it is
+    // asked on first use, by `large_page_size`.
+    let cfg = prim::mem_init_deferred();
     // The default 64 KiB slice fits every OS page size in use. The small
     // profile's 4 KiB slice does not fit a 16 KiB (Apple Silicon, some arm64
     // Linux) or 64 KiB (some arm64 / ppc64 Linux) kernel, and nothing else
@@ -84,7 +86,15 @@ pub fn large_page_size() -> usize {
         return v;
     }
     config_init();
-    LARGE_PAGE_SIZE.load(Ordering::Relaxed)
+    let v = LARGE_PAGE_SIZE.load(Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    // A backend that defers the query (`prim::LARGE_PAGE_SIZE_DEFERRED`, the
+    // same MAX). Benign race as in `config_init`: idempotent stores.
+    let v = prim::large_page_size_query();
+    LARGE_PAGE_SIZE.store(v, Ordering::Relaxed);
+    v
 }
 
 /// Round `size` up to a whole number of OS pages (never 0).
@@ -127,10 +137,13 @@ pub fn page_align_up(size: usize) -> usize {
 /// On 64-bit Unix the aligned block is cut from an over-reservation, and
 /// [`alloc_aligned`] returns the unaligned head and tail to the OS: two
 /// `munmap` calls at every process start, for address space nothing would
-/// have used (census 4, vein 10). Here they stay reserved. Everywhere else
-/// this is `alloc_aligned(size, alignment, false, false)`.
+/// have used (census 4, vein 10). Here they stay reserved. On 64-bit Windows
+/// the aligned path was worse: up to five calls (reserve, release, probe,
+/// release, reserve) where one oversized reservation does
+/// (`windows::reserve_untrimmed`). Everywhere else this is
+/// `alloc_aligned(size, alignment, false, false)`.
 pub fn reserve_aligned_forever(size: usize, alignment: usize) -> Result<OsBlock, PrimError> {
-    #[cfg(all(unix, not(miri), target_pointer_width = "64"))]
+    #[cfg(all(any(unix, windows), not(miri), target_pointer_width = "64"))]
     if !crate::FIXED_REGION {
         if !alignment.is_power_of_two() {
             return Err(22);
