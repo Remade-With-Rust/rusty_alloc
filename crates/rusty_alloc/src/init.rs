@@ -13,6 +13,10 @@
 //! in-flight `FREEING` remotes — the loom-modeled teardown order), zero the
 //! segments' thread id, and publish them on the global abandoned list. Any
 //! other thread's allocation slow path adopts them later.
+//!
+//! On Windows that destructor is not the last code a dying thread runs, so a
+//! second hook follows it: an image TLS callback that abandons a heap the
+//! thread created AFTER the first one ran (see `exit_late`).
 
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
@@ -794,6 +798,11 @@ fn init_thread_heap() -> *mut HeapBox {
     // nothing (`docs/plans/finished/firmware-code-size.md`, lever 2).
     if !crate::ONE_THREAD {
         done_slot().set(hb.cast::<c_void>());
+        // The slot's callback may already have run on this thread (it is
+        // exiting, and something allocated after our hook). The final hook
+        // covers that; referencing it here is what links it into the image.
+        #[cfg(all(windows, feature = "std", not(miri)))]
+        exit_late::keep();
     }
     hb
 }
@@ -875,10 +884,132 @@ unsafe extern "system" fn thread_done_cb(v: *const c_void) {
     if prim::process_exiting() {
         return;
     }
+    // Only the heap this thread still HAS. The slot keeps its value when a
+    // heap is torn down some other way, and then `v` is a box that has been
+    // freed, cached or given to another thread: after an explicit
+    // `thread_done` (`mi_thread_done`), after `exit_late` on a Windows that
+    // runs TLS callbacks before FLS callbacks (Server 2003 did; the order is
+    // not documented), and when `DeleteFiber` runs this callback for a fiber
+    // some other thread first allocated on. `BACKING_PTR` is the box
+    // `init_thread_heap` stored here, and every teardown clears it.
+    //
+    // Not on the single-threaded `no_std` build: its `BACKING_PTR` is one
+    // `static`, not a thread's, so it keeps the unconditional form.
+    #[cfg(feature = "std")]
+    if v.cast_mut().cast::<HeapBox>() != BACKING_PTR.with(|c| c.get()) {
+        return;
+    }
     if !v.is_null() {
-        // SAFETY: v is the HeapBox this thread stored in the done slot.
+        // SAFETY: v is the HeapBox this thread stored in the done slot, and
+        // (with `std`) the check above says it has not been torn down since.
         unsafe { thread_done(v.cast_mut().cast()) };
     }
+}
+
+/// The last word at thread exit on Windows: an image TLS callback, which the
+/// loader runs after every FLS callback, `thread_done_cb` included.
+///
+/// `thread_done_cb` is not the last code a dying thread runs. Windows runs
+/// the thread's FLS callbacks first, in slot order, and only then the image
+/// TLS callbacks and `DllMain(DLL_THREAD_DETACH)`. Our slot is created at the
+/// process's first allocation, so under `#[global_allocator]` nearly every
+/// other slot comes after it. Since Rust 1.98 one of them is std's, and its
+/// callback runs every `thread_local!` destructor of the thread
+/// (rust-lang/rust#148799; before 1.98 they ran from a `.CRT$XLB` TLS
+/// callback, which is later still). An allocation made there finds the heap
+/// slot back at the sentinel, creates a NEW heap for the dying thread, and
+/// `init_thread_heap` stores it in a done slot whose callback has already
+/// run. Nothing abandoned that heap. It stayed registered to a thread that no
+/// longer existed, with its pages and every abandoned segment it had adopted,
+/// until a later thread was given the same TEB address and its own exit swept
+/// it up (`take_heap_owned_by`); a forced `collect` on another thread could
+/// not reach it.
+///
+/// So this callback tears down whatever heap the thread still has, the way
+/// mimalloc has since v2.1.8 (`_mi_tls_callback_post`). `.CRT$XLY` is the
+/// last entry the linker can sort into the CRT's TLS callback array
+/// (`.CRT$XLA` to `.CRT$XLZ`), after the C runtime's and old std's, so their
+/// destructors have run by then too.
+///
+/// Microsoft documents neither order. FLS before TLS callbacks is what
+/// Wine's `LdrShutdownThread` does, and Wine's loader test asserts on
+/// Windows itself that FLS data is gone by `DLL_THREAD_DETACH`; Miri models
+/// it the same way. Nothing here depends on it: if this ran first,
+/// `thread_done_cb` would find `BACKING_PTR` cleared and do nothing.
+///
+/// The FLS callback stays the first hook and does the work on the usual
+/// exit. This one runs under the loader lock, which an FLS callback does not,
+/// so it is kept for the heap the first one could not see: `thread_done`
+/// takes our own spin locks and frees memory, and asks the loader for
+/// nothing.
+///
+/// What it cannot cover: a thread ended by `TerminateThread` runs no
+/// callback at all, and a heap created after this one (by a later
+/// `DllMain(DLL_THREAD_DETACH)`, when the allocator lives in a DLL) waits
+/// for TEB reuse as before.
+#[cfg(all(windows, feature = "std", not(miri)))]
+mod exit_late {
+    use core::ffi::c_void;
+
+    /// `DLL_THREAD_DETACH`. The loader also calls TLS callbacks for process
+    /// attach and detach and for thread attach; none of those ends a thread.
+    const THREAD_DETACH: u32 = 3;
+
+    /// `PIMAGE_TLS_CALLBACK`.
+    type Callback = extern "system" fn(*mut c_void, u32, *mut c_void);
+
+    // `#[used]` keeps the entry through rustc and LLVM, `keep` through the
+    // linker. This is how std registered its own callback up to 1.97.
+    #[used]
+    #[unsafe(link_section = ".CRT$XLY")]
+    static CALLBACK: Callback = on_thread_event;
+
+    unsafe extern "C" {
+        /// The image's TLS directory, defined by the C runtime. The loader
+        /// finds the callback array through it, so it has to be linked.
+        #[link_name = "_tls_used"]
+        static TLS_USED: u8;
+    }
+
+    extern "system" fn on_thread_event(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
+        if reason == THREAD_DETACH {
+            super::thread_exit_late();
+        }
+    }
+
+    /// Make the linker keep `CALLBACK` and the TLS directory: a reference it
+    /// can see, from code that runs whenever a thread heap exists.
+    #[inline]
+    pub(super) fn keep() {
+        // SAFETY: both are immutable statics that live as long as the image;
+        // the reads touch one initialised byte and one fn pointer (read as
+        // the thin pointer it is), and are volatile only so they cannot be
+        // optimised away.
+        unsafe {
+            let _ = (&raw const TLS_USED).read_volatile();
+            let _ = (&raw const CALLBACK)
+                .cast::<*const c_void>()
+                .read_volatile();
+        }
+    }
+}
+
+/// Body of the `exit_late` callback: abandon the heap this thread still has.
+#[cfg(all(windows, feature = "std", not(miri)))]
+fn thread_exit_late() {
+    // A const-init `Cell` with no destructor: plain TLS, valid until the
+    // loader frees the thread's TLS block, which is after its callbacks.
+    let hb = BACKING_PTR.with(|c| c.get());
+    // Null on a thread that never allocated, and on the usual exit, where
+    // `thread_done_cb` already did the work. `process_exiting` for the
+    // reason given there.
+    if hb.is_null() || prim::process_exiting() {
+        return;
+    }
+    // SAFETY: `BACKING_PTR` is non-null only between `init_thread_heap` and
+    // `thread_done`, so `hb` is this thread's live box and no teardown has
+    // run on it; we are on its dying thread.
+    unsafe { thread_done(hb) };
 }
 
 #[cfg(any(not(windows), miri))]
@@ -924,6 +1055,14 @@ pub unsafe fn thread_done(hb: *mut HeapBox) {
             unsafe { thread_done_one(extra) };
         }
     }
+    // The thread owns no heap now. `BACKING_PTR` says so too, because both
+    // Windows exit hooks read it to learn whether there is a heap left to
+    // tear down (`thread_done_cb`, `exit_late`). Windows only: elsewhere
+    // nothing reads it at exit, and macOS has torn the thread's
+    // `thread_local!` storage down by the time this runs (see
+    // `HeapBox::subproc`).
+    #[cfg(all(windows, feature = "std", not(miri)))]
+    BACKING_PTR.with(|c| c.set(ptr::null_mut()));
 }
 
 /// Abandon one heap box (NEVER + delayed drain + unregister + free the box).

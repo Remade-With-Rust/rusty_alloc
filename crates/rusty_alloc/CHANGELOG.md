@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows: a thread that allocated while it was exiting left a heap
+  behind.** The exit hook is an FLS callback, and Windows runs other code
+  on a dying thread after it: the callbacks of FLS slots created later,
+  then the image TLS callbacks. Since Rust 1.98 std runs a thread's
+  `thread_local!` destructors from such an FLS callback, and before 1.98
+  from a TLS callback. An allocation made there created a new heap for the
+  thread and stored it in the slot whose callback had already run, so
+  nothing abandoned it. The heap stayed registered to a dead thread, with
+  its pages and every abandoned segment it had adopted, where no other
+  thread and no `collect` could reach them, until a later thread was given
+  the same TEB address. Under `#[global_allocator]` on Windows 11, 4,096
+  thread exits with a `thread_local!` destructor that allocates left about
+  250 heaps registered and about 800 MiB committed after a forced
+  `collect`; now none, and 0 MiB. A second hook runs last, as mimalloc's
+  does since v2.1.8: a TLS callback in `.CRT$XLY` abandons whatever heap
+  the thread still has. The FLS callback now also ignores a slot value
+  that is not the thread's live heap (after `mi_thread_done`, or a fiber
+  deleted from another thread), which it used to tear down a second time.
+  Other platforms are unchanged (`tests/thread_exit_late.rs`,
+  `rusty_alloc-api`'s `tests/thread_exit_tls_dtor.rs`).
+
 ## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.6.0...rusty_alloc-v2.7.0) - 2026-12-02
 
 ### Semver note (read before upgrading)
