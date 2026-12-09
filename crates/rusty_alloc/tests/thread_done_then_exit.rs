@@ -40,18 +40,19 @@ fn watchdog(secs: u64) {
     });
 }
 
+// Under Miri the mock prim's TLS destructors never fire (`prim/mock.rs`), so
+// no exit hook runs: there is no second teardown to catch, and the registry
+// cannot return to its baseline when the live threads exit.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn explicit_thread_done_then_exit_tears_down_once() {
-    if !cfg!(miri) {
-        watchdog(120);
-    }
+    watchdog(120);
     // Make sure the calling thread (and so the process) has its heap first.
     let p = malloc(BLOCK);
     assert!(!p.is_null());
     // SAFETY: p came from malloc above.
     unsafe { free(p) };
-    let rounds = if cfg!(miri) { 2 } else { 64 };
-    for round in 0..rounds {
+    for round in 0..64 {
         let base = live_heaps();
         std::thread::spawn(|| {
             let p = malloc(BLOCK);
