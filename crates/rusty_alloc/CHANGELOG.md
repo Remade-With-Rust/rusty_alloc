@@ -29,6 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted from another thread), which it used to tear down a second time.
   Other platforms are unchanged (`tests/thread_exit_late.rs`,
   `rusty_alloc-api`'s `tests/thread_exit_tls_dtor.rs`).
+- **Linux and macOS: `mi_thread_done` followed by the thread's exit tore
+  the heap down twice.** `thread_done` released the heap box but left the
+  thread's exit slot holding it, so the pthread destructor ran `thread_done`
+  again on the released box. With the box in the cache, it was parked there
+  twice and two live threads were later handed the same `HeapBox`; their
+  exits then livelocked in `heaps_unregister` (a test thread spun at 745 %
+  CPU for 40 minutes). `thread_done` now clears the slot when it still holds
+  a value, which only the explicit path does. Windows had the same double
+  teardown (a segfault in one run in ten), fixed above by the FLS callback's
+  check against the live heap (`tests/thread_done_then_exit.rs`).
 
 ## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.6.0...rusty_alloc-v2.7.0) - 2026-12-02
 

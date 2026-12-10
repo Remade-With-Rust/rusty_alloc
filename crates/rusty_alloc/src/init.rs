@@ -1063,6 +1063,24 @@ pub unsafe fn thread_done(hb: *mut HeapBox) {
     // `HeapBox::subproc`).
     #[cfg(all(windows, feature = "std", not(miri)))]
     BACKING_PTR.with(|c| c.set(ptr::null_mut()));
+    // And the exit hook must not find the box again. After an explicit
+    // `thread_done` (`mi_thread_done`) on a thread that then exits without
+    // allocating, the done slot still held the box this call released, and
+    // the pthread destructor ran `thread_done` on it a second time: the box
+    // went into the cache twice, two live threads were handed the same
+    // `HeapBox`, and their exits livelocked in `heaps_unregister`
+    // (`tests/thread_done_then_exit.rs`). Inside the destructor POSIX has
+    // already nulled the value, so this stores only on the explicit path.
+    // Windows has its own guard (`thread_done_cb` compares against
+    // `BACKING_PTR`), and its hooks run where an `FlsSetValue` is best not
+    // made.
+    #[cfg(any(not(windows), miri))]
+    if !crate::ONE_THREAD {
+        let slot = done_slot();
+        if !slot.get().is_null() {
+            slot.set(ptr::null_mut());
+        }
+    }
 }
 
 /// Abandon one heap box (NEVER + delayed drain + unregister + free the box).
