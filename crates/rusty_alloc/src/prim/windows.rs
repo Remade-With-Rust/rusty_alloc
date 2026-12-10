@@ -6,7 +6,9 @@
 //!   dance (`win_alloc_aligned` upstream) because Windows cannot partially free.
 //! - Fresh commits are zero pages; decommitted ranges fault until recommitted.
 //! - Large pages need `SeLockMemoryPrivilege`; we attempt and fall back.
-//! - Thread-exit callbacks come from fiber-local storage (`FlsAlloc`).
+//! - Thread-exit callbacks come from fiber-local storage (`FlsAlloc`). They
+//!   run before the image TLS callbacks, so `init::exit_late` adds one of
+//!   those for what a thread allocates after ours.
 
 use core::ffi::c_void;
 use core::ptr;
