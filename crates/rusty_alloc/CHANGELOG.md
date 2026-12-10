@@ -11,16 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- *(init)* an explicit thread_done followed by exit tears down once
-- *(windows)* abandon a heap created after the thread-exit hook
-
-### Other
-
-- *(windows)* ten system-call wins, measured by an OS-call census
-- *(thread_done_then_exit)* ignore under Miri, whose mock TLS runs no exit hooks
-
-### Fixed
-
 - **Windows: a thread that allocated while it was exiting left a heap
   behind.** The exit hook is an FLS callback, and Windows runs other code
   on a dying thread after it: the callbacks of FLS slots created later,

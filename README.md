@@ -209,6 +209,22 @@ carve cursor, and a heap gives back free spans it has seen unused for a whole
 Windows heap's time, and loops that free and reallocate fault exactly as many
 pages as before.
 
+### Windows: system calls
+
+2.7.1 counts every OS call the allocator makes (`--cfg ra_os_census`, exact,
+the same on every run; `bench/os-census.sh`) and removes the ones nothing
+needed:
+
+| scenario | 2.7.0 | **2.7.1** |
+|---|---:|---:|
+| a process's first allocation | 84–88 | **6** |
+| 40 MiB alloc/free, 50 rounds | 200 | **51** |
+| 300 MiB alloc/free, 10 rounds | 40 | **11** |
+| 300 / 40 MiB alternating, 10 rounds | 80 | **39** |
+| 2 GiB alloc/free, 3 rounds | 16–24 | **7** |
+
+Peak commit on the builds above is unchanged within run-to-run noise.
+
 ### The `free` fast path
 
 `free` is the function a real program spends its allocator time in, so it is
