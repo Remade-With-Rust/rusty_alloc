@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.1...rusty_alloc-v2.7.2) - 2026-12-10
+
+### Fixed
+
+- *(arena)* never join two Windows reservations into one adopted arena
+
+### Other
+
+- Merge main and #72 into windows-sys-0.101.0
+
 ### Fixed
 
 - **Windows: arena adoption no longer joins two OS reservations into one
