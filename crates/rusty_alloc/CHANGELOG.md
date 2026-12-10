@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.0...rusty_alloc-v2.7.1) - 2026-12-10
+
 ### Fixed
 
 - **Windows: a thread that allocated while it was exiting left a heap

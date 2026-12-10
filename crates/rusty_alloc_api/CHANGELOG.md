@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.7.0...rusty_alloc-api-v2.7.1) - 2026-12-10
+
+### Fixed
+
+- *(windows)* abandon a heap created after the thread-exit hook
+
 ## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.6.0...rusty_alloc-api-v2.7.0) - 2026-12-02
 
 ### Changed
