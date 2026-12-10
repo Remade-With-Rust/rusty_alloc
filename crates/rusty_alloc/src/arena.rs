@@ -1202,6 +1202,14 @@ pub fn chunk_free_marked(p: *mut u8, fully_committed: bool) -> bool {
 /// grow-free-grow-free pattern collapses into ONE arena that tracks the peak
 /// footprint, instead of one slot per 32 MiB forever.
 ///
+/// **Not on Windows** ([`EXTEND_IN_PLACE`]): two `VirtualAlloc` reservations
+/// can sit back to back, and one `MEM_COMMIT` cannot span them. An arena
+/// extended across the seam hands out multi-chunk runs whose commit fails
+/// with `ERROR_INVALID_ADDRESS`. Only the adoption tests adopt on Windows;
+/// one of them extended another's arena across two reservations, and a huge
+/// block that later claimed the run over the seam fell back to the OS
+/// (`segment::purge_delay_tests`, a CI flake under `ra_shared_light_heap`).
+///
 /// Returns the arena id (existing on extension, fresh on registration), or
 /// `None` for a block this module cannot recycle — not chunk-aligned, not a
 /// whole number of chunks, or the table is full — in which case the caller
@@ -1211,6 +1219,10 @@ pub fn chunk_free_marked(p: *mut u8, fully_committed: bool) -> bool {
 ///
 /// Registration allocates the descriptor through [`os::alloc_aligned`]; that
 /// is an ALLOCATION, never a free, so it cannot re-enter this function.
+/// Whether [`adopt_os_block`] may extend an arena with an adjacent block.
+/// False on Windows, where adjacent reservations stay separate (see there).
+const EXTEND_IN_PLACE: bool = !cfg!(windows);
+
 #[allow(clippy::needless_range_loop)] // indexed scan over a fixed atomic table
 pub(crate) fn adopt_os_block(ptr: *mut u8, size: usize) -> Option<i32> {
     let addr = ptr.addr();
@@ -1229,6 +1241,9 @@ pub(crate) fn adopt_os_block(ptr: *mut u8, size: usize) -> Option<i32> {
         core::hint::spin_loop();
     }
     let id = (|| {
+        if !EXTEND_IN_PLACE {
+            return None;
+        }
         let count = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
         for id in 0..count {
             let a = ARENAS[id].load(Ordering::Acquire);
@@ -1433,7 +1448,8 @@ pub(crate) mod adopt_tests {
     /// A block that lands exactly at an adopted arena's end EXTENDS it —
     /// same id, larger live area — because on wasm consecutive `memory.grow`
     /// blocks are contiguous and one growing arena is what keeps the fixed
-    /// MAX_ARENAS table from filling.
+    /// MAX_ARENAS table from filling. On Windows it registers a second arena
+    /// instead ([`EXTEND_IN_PLACE`]).
     #[test]
     fn adjacent_adoption_extends_in_place() {
         let _g = lock();
@@ -1443,24 +1459,32 @@ pub(crate) mod adopt_tests {
         // SAFETY: one chunk into the same live reservation.
         let mid = unsafe { b.ptr.add(SEGMENT_SIZE) };
         let second = adopt_os_block(mid, 2 * SEGMENT_SIZE).expect("adjacent block");
-        // The arena ending at `mid` is unique (regions never overlap), so
-        // wherever the first chunk landed — a fresh arena, or coalesced into
-        // an earlier test's — the second adoption must land in that same one.
-        assert_eq!(
-            first, second,
-            "adjacent block registered a new arena instead of extending"
-        );
-        let (base, sz) = arena_area(first);
-        assert!(
-            base.addr() <= b.ptr.addr() && base.addr() + sz >= b.ptr.addr() + 3 * SEGMENT_SIZE,
-            "extension did not publish the enlarged area"
-        );
+        let mut held = drain(first);
+        if EXTEND_IN_PLACE {
+            // The arena ending at `mid` is unique (regions never overlap), so
+            // wherever the first chunk landed — a fresh arena, or coalesced
+            // into an earlier test's — the second adoption must land in that
+            // same one.
+            assert_eq!(
+                first, second,
+                "adjacent block registered a new arena instead of extending"
+            );
+            let (base, sz) = arena_area(first);
+            assert!(
+                base.addr() <= b.ptr.addr() && base.addr() + sz >= b.ptr.addr() + 3 * SEGMENT_SIZE,
+                "extension did not publish the enlarged area"
+            );
+        } else {
+            // Windows: a separate arena, whose area is exactly the block.
+            assert_ne!(first, second, "adjacent block extended an arena on Windows");
+            assert_eq!(arena_area(second), (mid, 2 * SEGMENT_SIZE));
+            held.extend(drain(second));
+        }
         let ours = [
             b.ptr.addr(),
             b.ptr.addr() + SEGMENT_SIZE,
             b.ptr.addr() + 2 * SEGMENT_SIZE,
         ];
-        let held = drain(first);
         let mut got: Vec<usize> = held
             .iter()
             .map(|&(p, _)| p.addr())
