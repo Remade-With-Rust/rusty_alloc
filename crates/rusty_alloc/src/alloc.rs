@@ -767,20 +767,20 @@ pub fn zalloc(size: usize) -> *mut u8 {
             // `malloc_dry`.
             return zalloc_dry(hb, size, p);
         }
-        zalloc_slow(hb, size)
+        zalloc_generic_from(hb, size)
     }
 }
 
 /// [`zalloc`]'s small miss: the direct page's `free` list is dry. The swap
 /// trip of [`malloc_dry`], and then the zeroing with the page still in hand.
 ///
-/// calloc's swap trip was dearer than malloc's: `zalloc_slow`, then
+/// calloc's swap trip was dearer than malloc's: the old `zalloc_slow`, then
 /// `Heap::zalloc` trying the same dry list again, then the generic path, and
 /// then `usable_size` resolving the page from the block to learn how much to
 /// zero. Here the page is the one the fast path just read.
 ///
 /// # Safety
-/// As [`malloc_dry`], `hb` first as [`zalloc_slow`] has it.
+/// As [`malloc_dry`], `hb` first as [`zalloc_generic_from`] has it.
 #[cold]
 #[inline(never)]
 unsafe fn zalloc_dry(hb: *mut init::HeapBox, size: usize, pg: *mut Page) -> *mut u8 {
@@ -793,26 +793,30 @@ unsafe fn zalloc_dry(hb: *mut init::HeapBox, size: usize, pg: *mut Page) -> *mut
             ptr::write_bytes(b, 0, (*pg).block_size);
             return b;
         }
-        zalloc_slow(hb, size)
+        zalloc_generic_from(hb, size)
     }
 }
 
-/// [`zalloc`]'s miss: the sentinel test, then the heap's own zalloc.
+/// [`zalloc`]'s miss: the sentinel test, then the heap's generic path.
+///
+/// Every caller arrives having already asked the direct table, or knowing
+/// the size is above it. This used to be `zalloc_slow`, which went through
+/// `Heap::zalloc` and so asked the direct table again: dead for a size above
+/// it, a size compare and a branch on every such `calloc`; and after a dry
+/// page whose swap trip failed, a second pop of the same empty page.
+///
+/// The one test: the sentinel's heap has the deferred-hook flag permanently
+/// set (`Heap::sentinel`), so "no heap yet" and "the hook is due" are one
+/// read, and both leave (census 4, vein 7).
 ///
 /// # Safety
 /// `hb` is `heap_box_fast()` of the calling thread.
 #[cold]
 #[inline(never)]
-// (`hb` first here, unlike `malloc_slow`: calloc's size is the product it
-// just computed, not an incoming register, and `size` first measured
-// +1.06 Ir per calloc.)
-unsafe fn zalloc_slow(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
-    // The one test of `malloc_slow_body`: the sentinel's heap has the
-    // deferred-hook flag permanently set (`Heap::sentinel`), so "no heap
-    // yet" and "the hook is due" are one read, and both leave. With the
-    // hook's call gone from this body, nothing is live across a call and
-    // the common miss is a tail call into the heap (census 4, vein 7).
-    //
+// (`hb` first, unlike `malloc_slow`: calloc's size is the product it just
+// computed, not an incoming register, and `size` first measured +1.06 Ir
+// per calloc.)
+unsafe fn zalloc_generic_from(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
     // SAFETY: a raw one-byte read of the TLS box's heap, real or sentinel;
     // `&mut Heap` is formed only when the flag is clear.
     unsafe {
@@ -820,15 +824,15 @@ unsafe fn zalloc_slow(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
         if (*h).deferred_due {
             return zalloc_slow_rare(hb, size);
         }
-        (*h).zalloc(size)
+        (*h).zalloc_generic(size)
     }
 }
 
-/// The rare half of [`zalloc_slow`]: no heap yet, or the deferred-free hook
-/// is due.
+/// The rare half of [`zalloc_generic_from`]: no heap yet, or the
+/// deferred-free hook is due.
 ///
 /// # Safety
-/// As [`zalloc_slow`].
+/// As [`zalloc_generic_from`].
 #[cold]
 #[inline(never)]
 unsafe fn zalloc_slow_rare(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
@@ -2271,9 +2275,37 @@ unsafe fn realloc_live_body(p: ptr::NonNull<u8>, newsize: usize) -> *mut u8 {
         } else {
             newsize
         };
+        // Copies of 65..=128 bytes take the leaf too, on an arm of their own,
+        // so that a shorter copy asks exactly the question it asked before.
         if copy > 64 {
-            return realloc_move_out::<true>(p, newsize, copy, pg);
+            if copy > SMALL_COPY_MAX {
+                return realloc_move_out::<true>(p, newsize, copy, pg);
+            }
+            return realloc_leaf::<true>(p, newsize, copy, pg);
         }
+        realloc_leaf::<false>(p, newsize, copy, pg)
+    }
+}
+
+/// The move of [`realloc_live_body`] as a leaf: pop a block of the new size
+/// from this thread's direct table, copy, free the old block. `BIG`: the copy
+/// is 65..=128 bytes (else at most 64), so it is two 64-byte copies with no
+/// ladder above them.
+///
+/// # Safety
+/// As [`realloc_move_at`], with `pg == page_of(segment_of(p), p)` a plain
+/// page and `copy <= SMALL_COPY_MAX`.
+#[inline(always)]
+unsafe fn realloc_leaf<const BIG: bool>(
+    p: *mut u8,
+    newsize: usize,
+    copy: usize,
+    pg: *mut Page,
+) -> *mut u8 {
+    // SAFETY: as `realloc_live_body`: `direct` entries are live pages of this
+    // thread's heap or the immortal empty page, and a non-null pop is a
+    // fresh block of at least `newsize >= copy` bytes, distinct from `p`.
+    unsafe {
         if newsize <= SMALL_SIZE_MAX {
             let hb = init::heap_box_fast();
             let h = (*hb).heap.get();
@@ -2283,12 +2315,17 @@ unsafe fn realloc_live_body(p: ptr::NonNull<u8>, newsize: usize) -> *mut u8 {
                 {
                     (*h).stats.allocs += 1;
                 }
-                copy_small(p, np, copy);
+                if BIG {
+                    core::ptr::copy_nonoverlapping(p, np, 64);
+                    core::ptr::copy_nonoverlapping(p.add(copy - 64), np.add(copy - 64), 64);
+                } else {
+                    copy_small(p, np, copy);
+                }
                 stat_realloc(false);
                 return free_moved(p, pg, np);
             }
         }
-        realloc_move_out::<false>(p, newsize, copy, pg)
+        realloc_move_out::<BIG>(p, newsize, copy, pg)
     }
 }
 
@@ -2479,6 +2516,16 @@ unsafe fn realloc_live_classic(p: ptr::NonNull<u8>, newsize: usize) -> *mut u8 {
     // growth arm paid that register's push and pop and the alignment pair
     // that came with it.
     let copy = if newsize > usable {
+        // A LARGE block grows where it is when what follows its span has
+        // the room (`segment::span_grow`): no fresh span, no copy, and no
+        // old span left behind in the wrong size.
+        // SAFETY: `pg` is `p`'s live page; a single-block page that is
+        // neither huge nor aligned is a large span of a Normal segment, and
+        // the owner check makes this thread the one that may reshape it.
+        if unsafe { large_grows_in_place(seg, pg, newsize) } {
+            stat_realloc(true);
+            return p;
+        }
         // A growth copies the whole old block.
         usable
     } else if newsize >= usable / 2 {
@@ -2502,6 +2549,24 @@ unsafe fn realloc_live_classic(p: ptr::NonNull<u8>, newsize: usize) -> *mut u8 {
     // frame it saved was smaller than the call it added.
     // SAFETY: forwarded contract; `copy <= usable` and `copy <= newsize`.
     unsafe { realloc_move_at(p, newsize, copy, seg, pg) }
+}
+
+/// Whether the block on `pg` is a large one this thread owns and has just
+/// been grown in place to `newsize` bytes.
+///
+/// # Safety
+/// `pg` is the live page of a live block of ours in `seg`.
+#[inline]
+unsafe fn large_grows_in_place(seg: *mut Segment, pg: *mut Page, newsize: usize) -> bool {
+    // SAFETY: caller contract.
+    unsafe {
+        let flags = (*pg).flags.load(Ordering::Relaxed);
+        flags & (pflags::HAS_ALIGNED | pflags::SINGLE_BLOCK | pflags::HUGE_SEGMENT)
+            == pflags::SINGLE_BLOCK
+            && newsize <= crate::types::LARGE_OBJ_SIZE_MAX
+            && (*seg).thread_id.load(Ordering::Relaxed) == init::thread_id()
+            && crate::segment::span_grow(seg, pg, newsize)
+    }
 }
 
 /// Allocate, copy `copy` bytes and free `p`, for a caller that has resolved
@@ -2567,6 +2632,16 @@ unsafe fn copy_block(src: *const u8, dst: *mut u8, n: usize) {
         }
     }
 }
+
+/// The longest copy the realloc leaf makes in line, without `memcpy`.
+///
+/// It was 64. The rung above it, 65 to 128 bytes, is the copy of every
+/// growth out of a 128-byte block or a 96- or 112-byte one, and it left the
+/// frameless leaf for `realloc_move_out`: three pushes, three pops, the
+/// register moves for the call and `memcpy`'s own size dispatch around the
+/// same eight loads and eight stores this does in line
+/// (`realloc_leaf::<true>`).
+const SMALL_COPY_MAX: usize = 128;
 
 /// Copy `n <= 64` bytes without a call or a loop.
 ///
@@ -2906,7 +2981,7 @@ pub unsafe fn heap_zalloc_fast(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
             }
             return zalloc_dry(hb, size, p);
         }
-        zalloc_slow(hb, size)
+        zalloc_generic_from(hb, size)
     }
 }
 
@@ -2962,9 +3037,32 @@ pub unsafe fn heap_realloc_fast(
         } else {
             newsize
         };
+        // As `realloc_live_body`: 65..=128 bytes on a leaf arm of their own.
         if copy > 64 {
-            return heap_realloc_move_out::<true>(hb, p, newsize, copy, pg);
+            if copy > SMALL_COPY_MAX {
+                return heap_realloc_move_out::<true>(hb, p, newsize, copy, pg);
+            }
+            return heap_realloc_leaf::<true>(hb, p, newsize, copy, pg);
         }
+        heap_realloc_leaf::<false>(hb, p, newsize, copy, pg)
+    }
+}
+
+/// [`realloc_leaf`] from `hb`'s direct table.
+///
+/// # Safety
+/// As [`heap_realloc_fast`], with `pg == page_of(segment_of(p), p)` a plain
+/// page and `copy <= SMALL_COPY_MAX` (more than 64 exactly when `BIG`).
+#[inline(always)]
+unsafe fn heap_realloc_leaf<const BIG: bool>(
+    hb: *mut init::HeapBox,
+    p: *mut u8,
+    newsize: usize,
+    copy: usize,
+    pg: *mut Page,
+) -> *mut u8 {
+    // SAFETY: as `heap_realloc_fast`.
+    unsafe {
         if newsize <= SMALL_SIZE_MAX {
             let h = (*hb).heap.get();
             let np = crate::page::page_pop((*h).direct[crate::types::wsize_from_size(newsize)]);
@@ -2973,12 +3071,17 @@ pub unsafe fn heap_realloc_fast(
                 {
                     (*h).stats.allocs += 1;
                 }
-                copy_small(p, np, copy);
+                if BIG {
+                    core::ptr::copy_nonoverlapping(p, np, 64);
+                    core::ptr::copy_nonoverlapping(p.add(copy - 64), np.add(copy - 64), 64);
+                } else {
+                    copy_small(p, np, copy);
+                }
                 stat_realloc(false);
                 return free_moved(p, pg, np);
             }
         }
-        heap_realloc_move_out::<false>(hb, p, newsize, copy, pg)
+        heap_realloc_move_out::<BIG>(hb, p, newsize, copy, pg)
     }
 }
 

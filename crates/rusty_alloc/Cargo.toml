@@ -114,6 +114,9 @@ secure = []
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_System_Environment",
+    # `GetModuleHandleA` + `GetProcAddress`: `VirtualAlloc2`, looked up once
+    # (linking it would fail to load on Windows 10 before 1803).
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

@@ -17,7 +17,7 @@
 //! |---|---|
 //! | `show_errors` (0) | print error codes to stderr when no error hook is registered |
 //! | `purge_decommits` (5) | purge by decommit (on) or by reset (off) |
-//! | `purge_delay` (15) | milliseconds a freed span of at least `MEDIUM_PAGE_SLICES` slices, or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
+//! | `purge_delay` (15) | milliseconds a freed span of at least two slices (128 KiB), or a chunk returned to an arena, stays resident before it is purged: `> 0` (default 10 on Windows and Unix, as upstream) purges once it has stayed free that long (checked on the segment's later span frees and on each collect; a forced collect purges at once), `0` purges at once, `< 0` never purges (the default where purging is a no-op). |
 //! | `arena_reserve` (23) | size of the arena reservation (KiB) |
 //! | `disallow_arena_alloc` (27) | never place segments in the arena |
 //! | `guarded_min` / `guarded_max` (30, 31) | size bounds for guard-page sampling |
@@ -425,6 +425,24 @@ const DEFAULTS: [i64; OPTION_COUNT] = [
 static VALUES: [AtomicI64; OPTION_COUNT] = [const { AtomicI64::new(i64::MIN) }; OPTION_COUNT];
 static ENV_PARSED: AtomicBool = AtomicBool::new(false);
 
+/// Fill an option's `slot` with `v` during the start-up pass, unless it was
+/// [`set`] meanwhile. Takes the slot, not an index, so it has no bounds check
+/// of its own: callers index inside loops over the table's own length.
+///
+/// The pass runs on whichever thread reads an option first, AFTER the
+/// `ENV_PARSED` swap, so other threads already take the fast path and may
+/// [`set`] an option while the pass is still writing the table. A plain store
+/// here overwrote that `set`: a test that lowered `generic_collect` to 8 got
+/// the default 10,000 back about one run in five on Windows
+/// (`tests/heaps.rs`, `generic_collect_fires_on_its_own`), because a
+/// neighbouring test's first option read was running the pass. Filling only
+/// the `i64::MIN` sentinel keeps the pass's precedence (environment first,
+/// then the defaults fill what is left) and lets an explicit `set` win
+/// whenever it lands. Cold path only: `get` and `set` are unchanged.
+fn fill(slot: &AtomicI64, v: i64) {
+    let _ = slot.compare_exchange(i64::MIN, v, Ordering::AcqRel, Ordering::Acquire);
+}
+
 /// Parse the environment once. The common case — every call after the first —
 /// is one plain load and a branch, inlined into the caller.
 ///
@@ -452,9 +470,6 @@ fn ensure_init_slow() {
     // the no_std option story (P3 of `docs/plans/small-metal.md`, §2.5). This
     // is deletion, not a port: there is nothing to read, so the environment
     // pass does not exist rather than existing and returning nothing.
-    for i in 0..OPTION_COUNT {
-        VALUES[i].store(DEFAULTS[i], Ordering::Release);
-    }
     // ...and neither has `wasm32-unknown-unknown`. `std::env::var` there is a
     // stub that always fails, so the pass used to format 76 strings, allocate
     // 76 `String`s and read an environment that cannot exist — on every
@@ -473,6 +488,11 @@ fn ensure_init_slow() {
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
     env::pass();
+    // The defaults take every slot the environment left unset and no
+    // concurrent `set` has claimed (see `fill`).
+    for (slot, &d) in VALUES.iter().zip(DEFAULTS.iter()) {
+        fill(slot, d);
+    }
 }
 
 /// The environment pass, and why it owns no memory.
@@ -496,8 +516,6 @@ fn ensure_init_slow() {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod env {
-    use core::sync::atomic::Ordering;
-
     use super::{OPTION_COUNT, OPTION_NAMES, VALUES};
 
     /// Longest option name: the key buffer is sized by the table, not by hand.
@@ -523,10 +541,157 @@ mod env {
         {
             scan_pass();
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(all(windows, not(miri)))]
+        match scan_values_wide() {
+            Some(vals) => fill_all(&vals),
+            None => keyed_pass(),
+        }
+        #[cfg(not(any(all(target_os = "linux", not(miri)), all(windows, not(miri)))))]
         {
             keyed_pass();
         }
+    }
+
+    /// Windows' one walk: [`keyed_pass`]'s answers from ONE read of the
+    /// environment block instead of 76 `GetEnvironmentVariableA` calls
+    /// (`bench/os-census.sh`: env=76 -> 1 at every process start; each call
+    /// converted its name to UTF-16 on the process heap, took the PEB lock and
+    /// walked the whole block).
+    ///
+    /// It returns `None`, and [`keyed_pass`] runs as before, wherever the two
+    /// could disagree; otherwise the answers are the same by construction
+    /// (and `tests::wide_walk_matches_keyed_lookups` holds it to that):
+    ///
+    /// - Names: `GetEnvironmentVariable` matches case-insensitively through
+    ///   the NLS uppercase table. For our all-ASCII keys that is ASCII
+    ///   uppercasing, except for the two characters whose simple uppercase is
+    ///   ASCII: `ı` (U+0131 -> `I`) and `ſ` (U+017F -> `S`). A block with
+    ///   either in a name falls back.
+    /// - The FIRST matching entry is the one the API returns (a linear walk).
+    /// - Values: the A call converts through the ANSI code page. ASCII is
+    ///   unchanged by every code page; a non-ASCII value the pass would use
+    ///   falls back, so best-fit conversion (and a DBCS byte length) keeps its
+    ///   answer.
+    /// - Empty reads as unset (the A call returns 0 for both), so it falls
+    ///   through to `MIMALLOC_`. That matters: [`parse_value`] reads `""` as
+    ///   true, and Linux's `scan_pass` keeps an empty value. Too long for
+    ///   `VALUE_CAP` reads as unset, as there.
+    #[cfg(all(windows, not(miri)))]
+    fn scan_values_wide() -> Option<[Option<i64>; OPTION_COUNT]> {
+        let mut result = None;
+        crate::prim::env_block_wide(|block| {
+            let mut rusty: [Option<&[u16]>; OPTION_COUNT] = [None; OPTION_COUNT];
+            let mut mi: [Option<&[u16]>; OPTION_COUNT] = [None; OPTION_COUNT];
+            // Entries are NUL-separated; the first empty one ends the block.
+            for entry in block.split(|&c| c == 0) {
+                if entry.is_empty() {
+                    break;
+                }
+                // The name ends at the first `=` past position 0 (a leading
+                // `=` is part of the name, `=C:=C:\dir`, as for the API).
+                let name_len = entry
+                    .iter()
+                    .skip(1)
+                    .position(|&c| c == u16::from(b'='))
+                    .map_or(entry.len(), |p| p + 1);
+                if entry[..name_len]
+                    .iter()
+                    .any(|&c| c == 0x0131 || c == 0x017F)
+                {
+                    return; // `result` stays None: keyed_pass decides
+                }
+                let found = if let Some(r) = strip_wide(entry, b"RUSTY_ALLOC_") {
+                    Some((&mut rusty, r))
+                } else {
+                    strip_wide(entry, b"MIMALLOC_").map(|r| (&mut mi, r))
+                };
+                if let Some((table, rest)) = found {
+                    for i in 0..OPTION_COUNT {
+                        if let Some(v) = match_name_wide(rest, OPTION_NAMES[i].as_bytes()) {
+                            if table[i].is_none() {
+                                table[i] = Some(v);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // Values, copied out while the block is alive.
+            let mut out = [None; OPTION_COUNT];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let Ok(first) = copy_value_wide(rusty[i]) else {
+                    return;
+                };
+                let got = match first {
+                    Some(v) => Some(v),
+                    None => {
+                        let Ok(second) = copy_value_wide(mi[i]) else {
+                            return;
+                        };
+                        second
+                    }
+                };
+                *slot = got.and_then(|(buf, len)| parse_value(buf.get(..len)?));
+            }
+            result = Some(out);
+        });
+        result
+    }
+
+    /// `c` against an uppercase ASCII key byte, as the API compares names.
+    #[cfg(all(windows, not(miri)))]
+    #[inline]
+    fn eq_fold(c: u16, key: u8) -> bool {
+        c < 0x80 && (c as u8).to_ascii_uppercase() == key
+    }
+
+    /// `e` past `prefix`, if its name starts with it (case-insensitively).
+    #[cfg(all(windows, not(miri)))]
+    fn strip_wide<'a>(e: &'a [u16], prefix: &[u8]) -> Option<&'a [u16]> {
+        let head = e.get(..prefix.len())?;
+        head.iter()
+            .zip(prefix)
+            .all(|(&c, &b)| eq_fold(c, b))
+            .then(|| &e[prefix.len()..])
+    }
+
+    /// The value after `NAME=` when `rest` is exactly `name`, compared
+    /// case-insensitively, followed by `=`.
+    #[cfg(all(windows, not(miri)))]
+    fn match_name_wide<'a>(rest: &'a [u16], name: &[u8]) -> Option<&'a [u16]> {
+        let head = rest.get(..name.len())?;
+        if !head
+            .iter()
+            .zip(name)
+            .all(|(&c, &b)| eq_fold(c, b.to_ascii_uppercase()))
+        {
+            return None;
+        }
+        (rest.get(name.len()) == Some(&u16::from(b'='))).then(|| &rest[name.len() + 1..])
+    }
+
+    /// The value as the A call returns it: `Ok(None)` when absent, empty or
+    /// too long for `VALUE_CAP`, `Err` when it holds a non-ASCII unit (the
+    /// caller falls back to the A call itself, so best-fit conversion and a
+    /// DBCS byte length keep their answer).
+    #[cfg(all(windows, not(miri)))]
+    fn copy_value_wide(v: Option<&[u16]>) -> Result<Option<([u8; VALUE_CAP], usize)>, ()> {
+        let Some(v) = v else {
+            return Ok(None);
+        };
+        if v.iter().any(|&c| c >= 0x80) {
+            return Err(());
+        }
+        // `GetEnvironmentVariableA` needs room for its NUL: a value of
+        // `VALUE_CAP - 1` bytes fits, one more does not. Empty reads unset.
+        if v.is_empty() || v.len() > VALUE_CAP - 1 {
+            return Ok(None);
+        }
+        let mut out = [0u8; VALUE_CAP];
+        for (o, &c) in out.iter_mut().zip(v) {
+            *o = c as u8;
+        }
+        Ok(Some((out, v.len())))
     }
 
     /// The same pass as ONE walk of the environment (`prim::env_for_each`)
@@ -568,8 +733,8 @@ mod env {
             // SAFETY: each non-null entry points at a NUL-terminated value.
             let got =
                 unsafe { copy_value(rusty[i], &mut val).or_else(|| copy_value(mi[i], &mut val)) };
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
-                VALUES[i].store(v, Ordering::Release);
+            if let Some(v) = got.and_then(|len| parse_value(val.get(..len)?)) {
+                super::fill(&VALUES[i], v);
             }
         }
     }
@@ -631,17 +796,34 @@ mod env {
     /// One `getenv` per key: every host without `prim::env_for_each`.
     #[cfg_attr(all(target_os = "linux", not(miri)), allow(dead_code))]
     fn keyed_pass() {
+        fill_all(&keyed_values());
+    }
+
+    /// [`keyed_pass`]'s answers, one per option, before they are filled in:
+    /// the oracle Windows' one walk is tested against.
+    #[cfg_attr(all(target_os = "linux", not(miri)), allow(dead_code))]
+    fn keyed_values() -> [Option<i64>; OPTION_COUNT] {
         let mut key = [0u8; KEY_CAP];
         let mut val = [0u8; VALUE_CAP];
-        for i in 0..OPTION_COUNT {
+        let mut out = [None; OPTION_COUNT];
+        for (i, slot) in out.iter_mut().enumerate() {
             let name = OPTION_NAMES[i].as_bytes();
             let n = build_key(&mut key, b"RUSTY_ALLOC_", name);
             let got = lookup(&key[..n], &mut val).or_else(|| {
                 let n = build_key(&mut key, b"MIMALLOC_", name);
                 lookup(&key[..n], &mut val)
             });
-            if let Some(v) = got.and_then(|len| parse_value(&val[..len])) {
-                VALUES[i].store(v, Ordering::Release);
+            *slot = got.and_then(|len| parse_value(val.get(..len)?));
+        }
+        out
+    }
+
+    /// Every answer a pass found into its option, in table order.
+    #[cfg_attr(all(target_os = "linux", not(miri)), allow(dead_code))]
+    fn fill_all(vals: &[Option<i64>; OPTION_COUNT]) {
+        for (slot, v) in VALUES.iter().zip(vals) {
+            if let Some(v) = *v {
+                super::fill(slot, v);
             }
         }
     }
@@ -719,6 +901,92 @@ mod env {
                 let n = build_key(&mut key, b"RUSTY_ALLOC_", name.as_bytes());
                 assert!(n <= KEY_CAP, "{name}");
                 assert_eq!(key[n - 1], 0);
+            }
+        }
+
+        /// Windows' one walk against the 76 lookups it replaces, over the
+        /// cases where they could part: case, empty, unparsable, too long,
+        /// both prefixes, first occurrence, and the inputs that must fall
+        /// back (a non-ASCII value, a name with `ſ`).
+        #[cfg(all(windows, not(miri)))]
+        #[test]
+        fn wide_walk_matches_keyed_lookups() {
+            // Load the options FIRST: this crate's tests share a process, and
+            // a first load while a case below is set would change every other
+            // test's options.
+            let _ = super::super::get(0);
+            let long63 = "1".repeat(63);
+            let long64 = "1".repeat(64);
+            let cases: Vec<(Vec<(&str, &str)>, bool)> = vec![
+                (vec![], true),
+                (vec![("RUSTY_ALLOC_PURGE_DELAY", "25")], true),
+                (vec![("rusty_alloc_purge_delay", "7")], true),
+                (
+                    vec![
+                        ("Rusty_Alloc_Purge_Delay", "8"),
+                        ("MIMALLOC_PURGE_DELAY", "9"),
+                    ],
+                    true,
+                ),
+                (vec![("MIMALLOC_PURGE_DELAY", "9")], true),
+                (
+                    vec![
+                        ("RUSTY_ALLOC_PURGE_DELAY", ""),
+                        ("MIMALLOC_PURGE_DELAY", "9"),
+                    ],
+                    true,
+                ),
+                (
+                    vec![
+                        ("RUSTY_ALLOC_PURGE_DELAY", "maybe"),
+                        ("MIMALLOC_PURGE_DELAY", "9"),
+                    ],
+                    true,
+                ),
+                (vec![("RUSTY_ALLOC_PURGE_DELAY", " -1 ")], true),
+                (
+                    vec![("MIMALLOC_SHOW_STATS", "on"), ("mimalloc_verbose", "TRUE")],
+                    true,
+                ),
+                (vec![("RUSTY_ALLOC_PURGE_DELAY", &long63)], true),
+                (
+                    vec![
+                        ("RUSTY_ALLOC_PURGE_DELAY", &long64),
+                        ("MIMALLOC_PURGE_DELAY", "3"),
+                    ],
+                    true,
+                ),
+                (
+                    vec![
+                        ("RUSTY_ALLOC_PURGE_DELAYX", "5"),
+                        ("RUSTY_ALLOC_PURGE_DELA", "6"),
+                    ],
+                    true,
+                ),
+                (vec![("RUSTY_ALLOC_PURGE_DELAY", "\u{ff11}")], false),
+                (vec![("RUSTY_ALLOC_\u{17f}HOW_STATS", "1")], false),
+            ];
+            for (vars, walks) in &cases {
+                // SAFETY: Windows serialises the environment block under the
+                // PEB lock, so a concurrent reader sees a whole block.
+                unsafe {
+                    for (k, v) in vars {
+                        std::env::set_var(k, v);
+                    }
+                }
+                let walked = scan_values_wide();
+                let keyed = keyed_values();
+                // SAFETY: as above.
+                unsafe {
+                    for (k, _) in vars {
+                        std::env::remove_var(k);
+                    }
+                }
+                if *walks {
+                    assert_eq!(walked, Some(keyed), "case {vars:?}");
+                } else {
+                    assert_eq!(walked, None, "case {vars:?} must fall back");
+                }
             }
         }
 
@@ -947,19 +1215,19 @@ pub fn out_fmt(msg: &str) {
         // of wasm that this one interpolation of an ALREADY-`&str` argument
         // pulled into every build. Bytes to a writer need none of it.
         #[cfg(feature = "std")]
-        {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(msg.as_bytes());
-        }
+        write_stderr(msg.as_bytes());
         return;
     }
     // A hook that calls `out_fmt` again recurses until the stack dies
     // (OH-rusty_alloc-24).
-    if IN_OUTPUT.with(|c| c.get()) {
+    // `try_with`: `with` panics once the thread's locals are gone, and a hook
+    // may be called that late; there the call is dropped.
+    if IN_OUTPUT.try_with(|c| c.replace(true)).unwrap_or(true) {
         return;
     }
-    IN_OUTPUT.with(|c| c.set(true));
-    let _clear = HookExit(|| IN_OUTPUT.with(|c| c.set(false)));
+    let _clear = HookExit(|| {
+        let _ = IN_OUTPUT.try_with(|c| c.set(false));
+    });
     // NUL-terminate on the stack for the C hook (bounded copy).
     let bytes = msg.as_bytes();
     let mut buf = [0u8; 512];
@@ -971,6 +1239,42 @@ pub fn out_fmt(msg: &str) {
         let fun: OutputFun = core::mem::transmute::<*mut c_void, OutputFun>(f);
         fun(buf.as_ptr().cast(), a);
     }
+}
+
+/// `bytes` to standard error, best effort.
+///
+/// On unix straight to fd 2, not through `std::io::stderr()`: its reentrant
+/// lock and `write_all` carry panics (a lock-count `expect`, a `RefCell`
+/// borrow, a reslice by the returned count) that an `Allocator` method may
+/// not reach (`tools/no-unwind-scan.sh`). Stderr is unbuffered either way, so
+/// the bytes are the same; only the lock is gone, and these are whole lines
+/// written in one call.
+#[cfg(all(unix, feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    // SAFETY: fd 2 is the process's standard error; `ManuallyDrop` keeps the
+    // `File` from closing it.
+    let f = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let mut done = 0usize;
+    while let Some(rest) = bytes.get(done..) {
+        if rest.is_empty() {
+            return;
+        }
+        match (&*f).write(rest) {
+            Ok(0) => return,
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// `bytes` to standard error, best effort.
+#[cfg(all(not(unix), feature = "std"))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(bytes);
 }
 
 /// `"rusty_alloc: error <n>\n"` into `buf`, without a formatter.

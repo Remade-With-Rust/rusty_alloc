@@ -1,0 +1,96 @@
+diff --git a/crates/rusty_alloc/src/page.rs b/crates/rusty_alloc/src/page.rs
+index 7d921bf..c24b24d 100644
+--- a/crates/rusty_alloc/src/page.rs
++++ b/crates/rusty_alloc/src/page.rs
+@@ -1584,6 +1584,7 @@ pub unsafe fn page_extend_inline(page: *mut Page, area: *mut u8) {
+         let head = link_run(page, start, bsize, take, (*page).free);
+         (*page).free = head;
+         (*page).capacity = (capacity + take) as u32;
++        crate::segment::trace_ext(page, (capacity + take) * bsize);
+     }
+ }
+ 
+diff --git a/crates/rusty_alloc/src/segment.rs b/crates/rusty_alloc/src/segment.rs
+index 98b7a76..50fcc91 100644
+--- a/crates/rusty_alloc/src/segment.rs
++++ b/crates/rusty_alloc/src/segment.rs
+@@ -223,7 +223,7 @@ pub const LAZY_COMMIT: bool =
+ /// double from the header up to this step, so a full segment costs about a
+ /// dozen commit calls and the committed-but-uncarved tail stays under
+ /// max(the carved size, 4 MiB).
+-const COMMIT_STEP_MAX_SLICES: usize = (4 << 20) / SEGMENT_SLICE_SIZE;
++const COMMIT_STEP_MAX_SLICES: usize = (256 << 10) / SEGMENT_SLICE_SIZE;
+ 
+ /// How many slices to commit at the creation of a segment for a heap that
+ /// already owns one, when it wants `slices` from it: a whole step.
+@@ -1104,6 +1104,7 @@ pub unsafe fn span_alloc(seg: *mut Segment, slices: usize) -> (*mut Page, bool)
+                 // The FRONT of a free span: its interiors already point here.
+                 span_mark(seg, s, idx, slices, slices);
+                 (*seg).used_pages += 1;
++                trace_ev(1, seg, idx, slices);
+                 return (s, false);
+             }
+             s = (*s).next;
+@@ -1132,6 +1133,7 @@ pub unsafe fn span_alloc(seg: *mut Segment, slices: usize) -> (*mut Page, bool)
+         }
+         (*seg).next_free_slice = (idx + slices) as u32;
+         (*seg).used_pages += 1;
++        trace_ev(0, seg, idx, slices);
+         // Never-carved slices: mark all of them.
+         span_mark(seg, start, idx, slices, 1);
+         (start, (*seg).mem_is_zero)
+@@ -1162,6 +1164,7 @@ pub unsafe fn span_free(seg: *mut Segment, page: *mut Page) -> usize {
+         // Where the freed span sat before any merge: its interiors already
+         // point back to `freed_idx` (see `span_mark`).
+         let (freed_idx, freed_len) = (idx, len);
++        trace_ev(2, seg, idx, len);
+         (*seg).used_pages -= 1;
+         // Scrub page state so a stale slot can't masquerade as live.
+         (*page).block_size = 0;
+@@ -1481,6 +1484,7 @@ unsafe fn commit_frontier(seg: *mut Segment, need: usize) -> bool {
+             return false;
+         };
+         (*seg).commit_end = end as u32;
++        trace_ev(3, seg, have, end - have);
+         true
+     }
+ }
+@@ -2543,3 +2547,38 @@ mod free_slot_tests {
+         unsafe { free(blocks[0]) };
+     }
+ }
++
++// TEMPORARY (issue 63 investigation): span event trace.
++static TRACE: [core::sync::atomic::AtomicU64; 1 << 18] = [const { core::sync::atomic::AtomicU64::new(0) }; 1 << 18];
++static TRACE_N: AtomicUsize = AtomicUsize::new(0);
++#[inline]
++fn trace_ev(kind: u64, seg: *mut Segment, idx: usize, n: usize) {
++    let i = TRACE_N.fetch_add(1, Ordering::Relaxed);
++    if i < TRACE.len() {
++        let v = (kind << 60) | (((seg.addr() >> 25) as u64 & 0xfff) << 40) | ((idx as u64) << 20) | n as u64;
++        TRACE[i].store(v, Ordering::Relaxed);
++    }
++}
++/// Dump the trace: `kind seg idx n` per line.
++#[cfg(feature = "std")]
++#[unsafe(no_mangle)]
++pub extern "C" fn ra_trace_dump() {
++    use std::io::Write;
++    let n = TRACE_N.load(Ordering::Relaxed).min(TRACE.len());
++    let mut out = std::string::String::new();
++    for e in &TRACE[..n] {
++        let v = e.load(Ordering::Relaxed);
++        out.push_str(&std::format!("{} {} {} {}
++", v >> 60, (v >> 40) & 0xfff, (v >> 20) & 0xfffff, v & 0xfffff));
++    }
++    if let Ok(p) = std::env::var("RA_TRACE_FILE") {
++        let _ = std::fs::File::create(p).and_then(|mut f| f.write_all(out.as_bytes()));
++    }
++}
++/// TEMPORARY: a page now has `bytes` of its area carved into blocks.
++pub fn trace_ext(page: *mut Page, bytes: usize) {
++    let seg = segment_of(page.cast());
++    // SAFETY: `page` is a live span start of `seg`.
++    let idx = unsafe { page_index(seg, page) };
++    trace_ev(4, seg, idx, bytes.div_ceil(4096));
++}

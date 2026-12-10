@@ -66,13 +66,18 @@
 //!   paths these methods reach (`tools/no-unwind-scan.sh` counts them from
 //!   the machine code and holds the count to a baseline). None can fire
 //!   while the allocator's state is intact, but "cannot fire" is not what
-//!   the contract asks, so every method runs under a guard that turns an
-//!   unwind into an abort, in every build. Measured, callgrind, the
-//!   collection work of `bench/rust-globalalloc/src/alloc_work.rs`: the guard
-//!   costs 27.6 instructions per step on `Vec::new_in(RustyAlloc)` (2,507.89
-//!   to 2,535.48, where the same work through `#[global_allocator]` is
-//!   2,533.37) and 6.7 inside a `Heap`: a call that was a jump before. It
-//!   goes when the scan reads zero.
+//!   the contract asks, so a method runs under a guard that turns an unwind
+//!   into an abort, except in the one build shape the scan proves has no
+//!   panic left to guard: x86-64 Linux, release, the default features
+//!   (`rusty_alloc::NO_UNWIND_PROVEN`). There the count is zero under fat LTO
+//!   and under Cargo's default release profile, CI holds it there, and the
+//!   methods run bare. Measured, callgrind, the collection work of
+//!   `bench/rust-globalalloc/src/alloc_work.rs`: the guard costs 27.6
+//!   instructions per step on `Vec::new_in(RustyAlloc)` (2,507.89 to
+//!   2,535.48, where the same work through `#[global_allocator]` is
+//!   2,533.37) and 6.7 inside a `Heap`: a call that was a jump before.
+//!   Everywhere else (debug builds, where a `debug_assert!` can fire, other
+//!   targets, other features) the guard stays.
 //! * **`grow` and `shrink` may change the alignment**, which
 //!   `GlobalAlloc::realloc` cannot: an equal alignment goes to the in-place
 //!   reallocation, a different one is an allocate, copy and free.
@@ -102,9 +107,20 @@ impl Drop for AbortOnUnwind {
 /// bounds check on one of the allocator's own tables (see the module docs).
 /// Either firing is a bug in the allocator or its state already destroyed,
 /// and it must stop the process, not unwind through a half-updated `Vec`.
-/// With `panic = "abort"` nothing unwinds and this is the body alone.
+/// With `panic = "abort"` nothing unwinds and this is the body alone, and so
+/// it is where `rusty_alloc::NO_UNWIND_PROVEN` says the scan found nothing
+/// that could panic.
 #[inline(always)]
 fn no_unwind<R>(body: impl FnOnce() -> R) -> R {
+    if rusty_alloc::NO_UNWIND_PROVEN {
+        return body();
+    }
+    guarded(body)
+}
+
+/// `body` under the guard, in every build.
+#[inline(always)]
+fn guarded<R>(body: impl FnOnce() -> R) -> R {
     let guard = AbortOnUnwind;
     let out = body();
     core::mem::forget(guard);
@@ -466,7 +482,7 @@ unsafe impl Allocator for Heap {
 
 #[cfg(test)]
 mod tests {
-    use super::no_unwind;
+    use super::guarded;
 
     /// A panic inside a guarded body ends the process; it does not unwind to
     /// the caller. Run in a child, since the point is that it does not return.
@@ -475,7 +491,7 @@ mod tests {
     fn an_unwind_out_of_a_method_aborts() {
         const CHILD: &str = "RA_NO_UNWIND_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            no_unwind(|| panic!("deliberate: the guard must abort on this"));
+            guarded(|| panic!("deliberate: the guard must abort on this"));
         }
         let exe = std::env::current_exe().expect("the test binary's own path");
         let out = std::process::Command::new(exe)
@@ -497,4 +513,8 @@ mod tests {
             "the panic unwound to the harness instead of aborting"
         );
     }
+
+    /// A debug build keeps the guard: there a `debug_assert!` can panic, and
+    /// the scan proves only release builds. Checked when the tests compile.
+    const _: () = assert!(!(cfg!(debug_assertions) && rusty_alloc::NO_UNWIND_PROVEN));
 }

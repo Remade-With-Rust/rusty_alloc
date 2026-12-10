@@ -1,0 +1,201 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1ff8ac3..aac7ee7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -75,6 +75,7 @@ dependencies = [
+  "fd-pipeline",
+  "fd-testkit",
+  "regex-lite",
++ "rusty_alloc-api",
+ ]
+ 
+ [[package]]
+@@ -298,6 +299,12 @@ dependencies = [
+  "itoa",
+ ]
+ 
++[[package]]
++name = "portable-atomic"
++version = "1.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
++
+ [[package]]
+ name = "rayon"
+ version = "1.12.0"
+@@ -336,8 +343,104 @@ version = "2.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+ 
++[[package]]
++name = "rusty_alloc"
++version = "2.6.0"
++dependencies = [
++ "libc",
++ "portable-atomic",
++ "windows-sys",
++]
++
++[[package]]
++name = "rusty_alloc-api"
++version = "2.6.0"
++dependencies = [
++ "rusty_alloc",
++]
++
+ [[package]]
+ name = "stable_deref_trait"
+ version = "1.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
++
++[[package]]
++name = "windows-link"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
++
++[[package]]
++name = "windows-sys"
++version = "0.60.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb"
++dependencies = [
++ "windows-targets",
++]
++
++[[package]]
++name = "windows-targets"
++version = "0.53.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3"
++dependencies = [
++ "windows-link",
++ "windows_aarch64_gnullvm",
++ "windows_aarch64_msvc",
++ "windows_i686_gnu",
++ "windows_i686_gnullvm",
++ "windows_i686_msvc",
++ "windows_x86_64_gnu",
++ "windows_x86_64_gnullvm",
++ "windows_x86_64_msvc",
++]
++
++[[package]]
++name = "windows_aarch64_gnullvm"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a9d8416fa8b42f5c947f8482c43e7d89e73a173cead56d044f6a56104a6d1b53"
++
++[[package]]
++name = "windows_aarch64_msvc"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b9d782e804c2f632e395708e99a94275910eb9100b2114651e04744e9b125006"
++
++[[package]]
++name = "windows_i686_gnu"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "960e6da069d81e09becb0ca57a65220ddff016ff2d6af6a223cf372a506593a3"
++
++[[package]]
++name = "windows_i686_gnullvm"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fa7359d10048f68ab8b09fa71c3daccfb0e9b559aed648a8f95469c27057180c"
++
++[[package]]
++name = "windows_i686_msvc"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e7ac75179f18232fe9c285163565a57ef8d3c89254a30685b57d83a38d326c2"
++
++[[package]]
++name = "windows_x86_64_gnu"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9c3842cdd74a865a8066ab39c8a7a473c0778a3f29370b5fd6b4b9aa7df4a499"
++
++[[package]]
++name = "windows_x86_64_gnullvm"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0ffa179e2d07eee8ad8f57493436566c7cc30ac536a3379fdf008f47f6bb7ae1"
++
++[[package]]
++name = "windows_x86_64_msvc"
++version = "0.53.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+diff --git a/Cargo.toml b/Cargo.toml
+index d6efda4..c083c9d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -66,3 +66,7 @@ debug = "line-tables-only"
+ inherits = "release"
+ lto = "fat"
+ codegen-units = 1
++
++[patch.crates-io]
++rusty_alloc = { path = "E:/coding/rusty_alloc-i63/crates/rusty_alloc" }
++rusty_alloc-api = { path = "E:/coding/rusty_alloc-i63/crates/rusty_alloc_api" }
+diff --git a/crates/fd-cli/Cargo.toml b/crates/fd-cli/Cargo.toml
+index df44b54..35e4d71 100644
+--- a/crates/fd-cli/Cargo.toml
++++ b/crates/fd-cli/Cargo.toml
+@@ -22,10 +22,16 @@ default = ["msvc-signatures"]
+ # The shipped signature files derived from Microsoft's runtime code (crates/fd-libid): build
+ # with `--no-default-features` to leave them out.
+ msvc-signatures = ["fd-pipeline/msvc-signatures"]
++# Local A/B only: the Rust global allocator is rusty_alloc instead of the
++# Windows heap. The system-allocator binary is this crate without the feature.
++rusty-alloc = ["dep:rusty_alloc-api"]
++probe = []
++trace = []
+ 
+ [dependencies]
+ fd-pipeline = { workspace = true, default-features = false }
+ regex-lite.workspace = true
++rusty_alloc-api = { version = "2.6.0", optional = true }
+ 
+ [dev-dependencies]
+ fd-testkit.workspace = true
+diff --git a/crates/fd-cli/src/main.rs b/crates/fd-cli/src/main.rs
+index 7d1e555..89b215b 100644
+--- a/crates/fd-cli/src/main.rs
++++ b/crates/fd-cli/src/main.rs
+@@ -15,6 +15,19 @@ use fd_pipeline::{
+     RunOptions, RunStats, SelectError, Selector, Session, Sink, State, TextOptions, Va, VerifyOptions,
+ };
+ 
++/// Local measurement build. Every Rust allocation goes through rusty_alloc.
++#[cfg(all(feature = "rusty-alloc", not(feature = "probe")))]
++#[global_allocator]
++static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
++#[cfg(feature = "probe")]
++mod probe;
++#[cfg(all(feature = "rusty-alloc", feature = "probe"))]
++#[global_allocator]
++static GLOBAL: probe::Probe<rusty_alloc_api::RustyAlloc> = probe::Probe(rusty_alloc_api::RustyAlloc);
++#[cfg(all(not(feature = "rusty-alloc"), feature = "probe"))]
++#[global_allocator]
++static GLOBAL: probe::Probe<std::alloc::System> = probe::Probe(std::alloc::System);
++
+ /// The command ran and found problems (internal errors, verification failures).
+ const EXIT_FAILURES: u8 = 1;
+ /// Bad usage or an input that cannot be processed.
+@@ -721,6 +734,13 @@ fn parse(argv: &[String]) -> Result<Parsed, Failure> {
+ }
+ 
+ fn main() -> ExitCode {
++    let code = real_main();
++    #[cfg(feature = "probe")]
++    probe::report();
++    code
++}
++
++fn real_main() -> ExitCode {
+     let argv: Vec<String> = std::env::args().skip(1).collect();
+     if argv.first().is_some_and(|a| a == "libsig") {
+         return match libsig::main(&argv[1..]) {

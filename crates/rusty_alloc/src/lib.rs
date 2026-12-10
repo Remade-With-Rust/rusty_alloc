@@ -45,6 +45,56 @@ pub(crate) fn abort() -> ! {
     }
 }
 
+/// Whether this build is the shape `tools/no-unwind-scan.sh` proves free of
+/// panics on every path an `Allocator` method reaches: x86-64 Linux, no debug
+/// assertions, `opt-level` 2 or 3 (`build.rs`), the default features and no
+/// `ra_*` geometry. The scan counts the panic call sites in the machine code
+/// under fat LTO and under Cargo's default release profile, and holds both to
+/// zero in CI. At `opt-level` `s`, `z` and 1 a few table indexes keep their
+/// bounds checks (2, 5 and 16 sites when this was written), so it is `false`.
+///
+/// One shape it cannot tell apart: a release profile that turns
+/// `overflow-checks` on. Neither `cfg` nor a build script can see that
+/// setting. The debug test suite runs with overflow checks, so no tested path
+/// overflows; one that did would be reading corrupted state.
+///
+/// `rusty_alloc_api` reads it: where it is `true` its `Allocator` methods run
+/// bare, and elsewhere under a guard that turns an unwind into an abort. A
+/// downstream crate cannot see this crate's features through `cfg`, so the
+/// answer has to come from here. Not a stable interface.
+#[doc(hidden)]
+pub const NO_UNWIND_PROVEN: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_env = "gnu",
+    not(debug_assertions),
+    ra_opt_scanned,
+    feature = "std",
+    not(any(
+        feature = "debug_checks",
+        feature = "profile",
+        feature = "linkcheck",
+        feature = "blockmap",
+        feature = "secure",
+        loom,
+        kani,
+        ra_small_profile,
+        ra_single_threaded,
+        ra_max_extents = "8",
+        ra_max_extents = "16",
+        ra_max_extents = "64",
+        ra_aligned_region,
+        ra_segment_size = "256k",
+        ra_generic_collect = "64",
+        ra_generic_collect = "4096",
+        ra_generic_collect = "65536",
+        ra_small_wsize = "256",
+        ra_small_wsize = "512",
+        ra_shared_light_heap,
+        ra_tls_local_exec,
+    ))
+));
+
 /// A `thread_local!` that survives `no_std` — the single-heap profile.
 ///
 /// With `std` this expands to `std::thread_local!` unchanged, so the shipped
@@ -151,9 +201,22 @@ impl<T> SingleThreadCell<T> {
     pub(crate) const fn new(v: T) -> Self {
         Self(v)
     }
-    /// Mirrors `LocalKey::with`, which is the only accessor the crate uses.
+    /// Mirrors `LocalKey::with`.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         f(&self.0)
+    }
+    /// Mirrors `LocalKey::try_with`, which `options::out_fmt` uses so that a
+    /// hook called after the thread's locals are gone does not panic. A
+    /// `static` is never gone, so this always succeeds.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the signature is `LocalKey::try_with`'s"
+    )]
+    pub(crate) fn try_with<R>(
+        &self,
+        f: impl FnOnce(&T) -> R,
+    ) -> Result<R, core::convert::Infallible> {
+        Ok(f(&self.0))
     }
 }
 
@@ -227,10 +290,6 @@ pub(crate) const GUARD_PAGES: bool = cfg!(any(unix, windows, miri));
 /// for the reason `GUARD_PAGES` gives. Measured on the wasm size gate: they
 /// had added 2,768 bytes gzipped to a 20,873-byte module.
 pub(crate) const OS_PAGES: bool = cfg!(any(unix, windows, miri));
-
-/// Whether anything draws from a heap's CSPRNG: `secure` free-list keys, or
-/// guarded sampling. A build with neither never seeds it.
-pub(crate) const RNG_USED: bool = GUARD_PAGES || cfg!(feature = "secure");
 
 /// `true` where the prim is `prim::fixed`: one region, handed over once, with
 /// no OS behind it. The arena layer folds on this constant — there is nothing

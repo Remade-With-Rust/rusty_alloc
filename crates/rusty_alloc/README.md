@@ -11,14 +11,14 @@ cross-thread frees), rebuilt from the design rather than transliterated from
 the C. No C anywhere in the product; the C mimalloc is a development-only
 differential oracle and is never a dependency.
 
-**Status: `1.0.0` — the API is frozen; changes follow semver from here.**
+**Current release: `2.7.0`.** The API is stable and follows semver.
 
-> **Upgrade from 0.3.x or earlier — mandatory.** 0.4.0 fixed three
-> platform-independent use-after-frees on the abandon → adopt → reuse path.
-> **Treat 0.3.2 and earlier as unsound on every target.**
+> **Upgrade from 2.5.0 or earlier.** 2.6.0 fixed two soundness bugs: a
+> destroyable heap could unmap a dead thread's live blocks, and `Heap::alloc`
+> could return misaligned blocks on 32-bit targets.
 
-Tested on x86-64/aarch64 Linux, aarch64/x86-64 macOS and x86-64 Windows;
-executed on `wasm32-unknown-unknown` (Node VM self-test, no emscripten).
+Runs on x86-64 and aarch64 Linux, macOS and Windows, on
+`wasm32-unknown-unknown` (no emscripten), and on bare-metal microcontrollers.
 
 ## What it is
 
@@ -33,58 +33,43 @@ executed on `wasm32-unknown-unknown` (Node VM self-test, no emscripten).
 ## Performance (instruction counts, not seconds)
 
 Measured deterministically via callgrind instructions retired, x86-64 Linux,
-`LD_PRELOAD`. Side-by-side against the field (ratio = our instructions ÷
-theirs; **lower is better**):
+`LD_PRELOAD`, Rust 1.100, 2026-12-02 (2.7.0). Ratio = our instructions ÷
+theirs; **lower is better**:
 
 | workload | vs mimalloc | vs jemalloc | vs glibc |
 |---|---:|---:|---:|
-| lua | **0.962** | **0.835** | 0.813 |
+| lua | **0.957** | **0.829** | 0.809 |
 | perl | **0.988** | **0.889** | 0.810 |
 | sqlite | **0.995** | **0.976** | 0.988 |
 
-Whole programs come in at or under mimalloc (0.5–4 %), **2–17 % under
-jemalloc** (jemalloc 5.3.0) and up to 19 % under glibc. Counting only the
-allocator's own instructions, rusty_alloc executes **0.44× (lua), 0.68×
-(perl) and 0.70× (sqlite)** of mimalloc's. Measured 2026-11-12 (2.5.0).
+Whole programs come in under mimalloc (0.5–4 %), **2–17 % under jemalloc**
+(5.3.0) and up to 19 % under glibc. Counting only the allocator's own
+instructions, rusty_alloc executes **0.44× (lua), 0.68× (perl) and 0.71×
+(sqlite)** of mimalloc's (v2.4.5).
 
-The per-operation scan (small/med/big/large/huge, calloc, realloc, aligned,
-usable, batch, mixed and cross-thread ops) measures **below mimalloc on all 14
-operations**. Per-op ratios vs mimalloc: med **0.39**, big/large **0.40**,
-realloc **0.41**, small and aligned **0.42**, small_touch **0.45**, xthread
-**0.50**, calloc **0.52**, mixed **0.54**, usable **0.74**, batch lifo/fifo
-**0.80**, huge **0.003**.
+The per-operation scan measures **below mimalloc on all 23 operations**:
+huge (2 MiB) **0.003×**, blocks above 32 MiB **0.021×**, small `realloc`
+**0.36×**, `realloc` **0.38×**, med **0.39×**, `aligned_alloc` **0.39×**,
+big and large **0.40×**, small and `posix_memalign` **0.42×**, small_touch
+**0.45×**, xthread **0.50×**, calloc **0.52×**, mixed **0.54×**, new_batch
+**0.70×**, usable **0.74×**, batch lifo/fifo **0.80×**, calloc_batch
+**0.82×**. On workloads with a real working set it is `liveset` **0.86×**
+(65,536 live objects, a random victim replaced each step), `shbench`
+**0.83×** (bulk batches released in waves) and `xthread` **0.50×** (every
+free performed by a non-owning thread). The narrowest is a 256 KiB `calloc`,
+**0.97×**, where zeroing the memory is most of the work.
 
-Five of those hold ONE BLOCK LIVE at a time, so the page empties on every free
-and what they measure is page retire-and-recarve rather than steady-state
-service. On workloads with a real working set — the honest number for a
-program — it is `liveset` **0.86** (65,536 live objects, random victim replaced
-each step), `shbench` **0.85** (bulk batches released in waves) and `xthread`
-**0.50** (every free performed by a non-owning thread). Wall-clock time is deliberately not claimed: the measurement box
-cannot resolve it above its own noise floor, and instructions are not seconds.
+`free`'s fast path is **17 instructions against mimalloc's 25**. Resolving a
+pointer to its page takes four instructions through a per-slice table of page
+pointers in the segment header, and each page carries an owner word that
+holds its thread's id only while the page is plain, so one load and one
+compare answer both "is this my page" and "is it plain".
 
-Batch is the narrowest margin, and it is the one with a story. It sat at
-**1.008** after a ThreadSanitizer fix made a page-flags byte atomic, which
-costs exactly one instruction because LLVM will not fold an atomic load into a
-test's memory operand. That trade was kept — upstream reads the same byte
-non-atomically and has the race — and the instruction was won back elsewhere on
-the same path rather than by undoing it.
-
-`free`'s fast path is **17 instructions against mimalloc's 25**, down from 27
-at 2.2.0 and 21 at 2.4.0. The `used--` codegen floor `docs/opps.md` recorded
-is closed: it took five instructions from safe Rust because LLVM will not emit
-a memory-destination read-modify-write when the value must also drive a
-branch, and it is two now, written directly. Resolving a pointer to its page
-went from nine instructions to four: the segment header keeps a per-slice
-table of page pointers. And the flags test, the one row where upstream used
-to be cheaper, is gone: each page carries an owner word that holds its
-thread's id only while the page is plain, so one load and one compare answer
-both "is this my page" and "is it plain". The word is read atomically, so
-the sanitizer that found the old flags race still sees every access.
-
-Correctness on real software: jq, sqlite3, python3, git, xz, zstd, lua and
-perl produce **byte-identical output** under rusty_alloc, mimalloc and glibc;
-the full mimalloc-bench corpus (19 configurations, including the 8–16-thread
-storms) runs clean; Miri is clean over the whole target.
+**Windows commit charge** on real builds is within **1.07–1.29×** of the
+Windows heap (ninja, OpenTTD, Godot editor; 2.6.0 measured 1.4–2.7×), with
+OpenTTD's build running in 0.95× the Windows heap's time. Medium pages and a
+size class's first small page commit as they fill, and a heap gives back
+free spans it has seen unused for a whole `purge_delay`.
 
 ## Embedded: 2.2-4.0x faster than `esp-alloc` on an ESP32-S3
 
@@ -169,8 +154,9 @@ This crate is the allocator core. For the ergonomic Rust surface
 (`GlobalAlloc`, first-class `Heap`, the `Allocator` trait), use
 [`rusty_alloc-api`](https://crates.io/crates/rusty_alloc-api).
 
-Long-lived services should set `purge_delay >= 0` — the configuration with
-flat, measured RSS. The shipped default leaves purging opt-in.
+Freed memory is returned to the OS once it has been unused for `purge_delay`
+(10 ms by default); a loop that frees and reallocates within that window
+never refaults. Set `RUSTY_ALLOC_PURGE_DELAY` to tune it.
 
 ## Security
 

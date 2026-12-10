@@ -7,6 +7,240 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows: arena adoption no longer joins two OS reservations into one
+  arena.** `adopt_os_block` extended an arena with a block that ended up
+  right after it, as it should on wasm, where consecutive `memory.grow`
+  blocks are one region. On Windows two back-to-back `VirtualAlloc`
+  reservations stay separate, and one `MEM_COMMIT` cannot span them, so a
+  multi-chunk run claimed across the seam failed to commit
+  (`ERROR_INVALID_ADDRESS`) and the block fell back to the OS. Only tests
+  adopt on Windows; this was the intermittent CI failure of
+  `a_huge_buffer_loop_under_a_delay_never_purges_until_collected` (5 in 40
+  local runs of the `ra_shared_light_heap` build, 0 in 80 with the fix).
+  Adjacent blocks now get arenas of their own on Windows.
+
+## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.0...rusty_alloc-v2.7.1) - 2026-12-10
+
+### Fixed
+
+- **Windows: a thread that allocated while it was exiting left a heap
+  behind.** The exit hook is an FLS callback, and Windows runs other code
+  on a dying thread after it: the callbacks of FLS slots created later,
+  then the image TLS callbacks. Since Rust 1.98 std runs a thread's
+  `thread_local!` destructors from such an FLS callback, and before 1.98
+  from a TLS callback. An allocation made there created a new heap for the
+  thread and stored it in the slot whose callback had already run, so
+  nothing abandoned it. The heap stayed registered to a dead thread, with
+  its pages and every abandoned segment it had adopted, where no other
+  thread and no `collect` could reach them, until a later thread was given
+  the same TEB address. Under `#[global_allocator]` on Windows 11, 4,096
+  thread exits with a `thread_local!` destructor that allocates left about
+  250 heaps registered and about 800 MiB committed after a forced
+  `collect`; now none, and 0 MiB. A second hook runs last, as mimalloc's
+  does since v2.1.8: a TLS callback in `.CRT$XLY` abandons whatever heap
+  the thread still has. The FLS callback now also ignores a slot value
+  that is not the thread's live heap (after `mi_thread_done`, or a fiber
+  deleted from another thread), which it used to tear down a second time.
+  Other platforms are unchanged (`tests/thread_exit_late.rs`,
+  `rusty_alloc-api`'s `tests/thread_exit_tls_dtor.rs`).
+- **Linux and macOS: `mi_thread_done` followed by the thread's exit tore
+  the heap down twice.** `thread_done` released the heap box but left the
+  thread's exit slot holding it, so the pthread destructor ran `thread_done`
+  again on the released box. With the box in the cache, it was parked there
+  twice and two live threads were later handed the same `HeapBox`; their
+  exits then livelocked in `heaps_unregister` (a test thread spun at 745 %
+  CPU for 40 minutes). `thread_done` now clears the slot when it still holds
+  a value, which only the explicit path does. Windows had the same double
+  teardown (a segfault in one run in ten), fixed above by the FLS callback's
+  check against the live heap (`tests/thread_done_then_exit.rs`).
+
+### Performance
+
+- **Windows: a process's first allocation makes 6 system calls, not 84 to
+  88.** The options are read in one walk of the environment block instead
+  of 76 `GetEnvironmentVariableA` calls (same answers, held to them by a
+  test); the 1 GiB arena is one reservation instead of up to five, the same
+  count every run; the large-page size is asked only when something reads
+  it; the first arena descriptor and the first heap box are static storage
+  (also on Linux and macOS, one `mmap` each), which charges no more commit
+  than the pages they had.
+- **Windows: huge blocks stop committing and decommitting memory nothing
+  touches.** A freed huge block went back to its arena with its untouched
+  tail committed again, given back at the next allocation, and protection
+  was reset on every free: a 40 MiB alloc/free loop made 150 calls in 50
+  rounds, now 1. A freed block also holds that tail's commit no longer.
+- **Windows: a huge block bigger than an arena takes one reservation.** It
+  reserved a fresh 1 GiB arena it could not fit in on every allocation (also
+  on Linux and macOS), taking one of the 32 arena slots for good, then an
+  aligned reservation by luck or by a five-call dance. Now no arena, and
+  `VirtualAlloc2` with an alignment requirement where Windows has it (10
+  1803 and later; looked up at run time, so older Windows still loads).
+  Three 2 GiB blocks: 16 to 24 calls, now 7. Measured with an OS-call census
+  (`--cfg ra_os_census`, `bench/os-census.sh`); `docs/plans/windows-veins.md`
+  has every count.
+
+## [2.7.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.6.0...rusty_alloc-v2.7.0) - 2026-12-02
+
+### Semver note (read before upgrading)
+
+`heap::Heap` gained five public fields (`purge_next`, `purge_seen_ms`,
+`bins_seen`, `queues_live`, `exiting`), `page::Page` two (`partly`,
+`lazy_end`; it keeps its size) and `segment::Segment` one (`huge_trim`).
+Every field of these is public, so code that builds one with a struct
+literal must add them, and `cargo-semver-checks` reports it as breaking. It
+ships as a minor release, as 2.2.4 and 2.6.0 did for the same class: these
+are allocator state that callers obtain from the allocator (`Heap::new()`),
+never construct field by field. If you build `Heap { .. }` yourself, start
+from `Heap::new()` instead.
+
+### Changed
+
+- **Windows: a process commits far less memory for the same work** (issue 63).
+  Measured on fast-decomp, Rust 1.100, against 2.6.0 and the Windows heap,
+  peak commit charge (medians of interleaved runs):
+
+  | program, threads | Windows heap | 2.6.0 | now |
+  |---|---:|---:|---:|
+  | ninja, 1 | 17.6 MiB | 34.0 | 21.9 |
+  | ninja, 6 | 33.4 MiB | 90.6 | 43.0 |
+  | OpenTTD, 6 | 361 MiB | 493 | 405 |
+  | Godot editor, 6 | 1,024 MiB | 1,435 | 1,097 |
+
+  Run time against the Windows heap: OpenTTD's paired ratio is 0.950, where
+  2.6.0 measured 0.966 in the same rounds; ninja's differences are inside
+  the noise of the runs. Six loops that free memory and take it back fault
+  exactly as many pages as under 2.6.0 (`bench/issue63/faults.py`). A
+  process of 64 threads that each touch every size class once committed
+  518 MiB and now commits 134 (the Windows heap: 66). What changed, each its
+  own cause (`docs/plans/windows-commit-footprint.md` has the byte-exact
+  account). The first five are Windows only: elsewhere untouched memory is
+  not charged.
+  - **A medium page commits as it fills.** Its 512 KiB span was committed
+    when carved and then filled four blocks at a time, so a size class
+    holding one 40 KiB block charged 512 KiB. It now commits a 64 KiB slice
+    at a time as its blocks are carved, and carves one slice of blocks a
+    trip until the page is whole (`segment::PAGE_LAZY_COMMIT`).
+  - **The first small page of a size class commits 16 KiB, then 32, then
+    all 64.** A heap's first page for a class is the one that may hold three
+    blocks for the life of its thread. Later pages of the class commit whole.
+  - **A large block commits to its last OS page, not its last 64 KiB slice,**
+    and its usable size is what was committed.
+  - **A block above 32 MiB commits what it reaches, not whole 32 MiB
+    chunks.** A 33 MiB block committed 64 MiB.
+  - **A segment commits 256 KiB ahead of its carve cursor, not 4 MiB.** Every
+    thread's segment carried up to 4 MiB nothing had asked for.
+  - **Taking part of a purged free span commits the part taken.** The whole
+    free span was re-committed first: one slice taken from a purged 6 MiB
+    span committed 6 MiB. All platforms.
+- **A heap gives back free spans it has seen unused for a whole
+  `purge_delay`.** Under the default delay (10 ms) a freed span was given
+  back only when the SAME segment freed another large span, or by the
+  collect that runs every 10,000 slow-path allocations. A heap that freed
+  its large spans and moved on kept them resident. Now, when a heap carves a
+  span, it looks at its free spans at most once a delay, and purges those
+  that were already free at its last look. A loop that frees, pauses past
+  the delay and takes the same memory back (a frame, a request) purges
+  nothing, as before: a first cut that purged everything due at the first
+  carve after a pause made such a loop's allocations 2.2 times slower, and
+  `a_loop_that_pauses_and_reuses_purges_nothing` holds the line. All
+  platforms; this is resident memory, not only commit: OpenTTD's peak
+  working set went from 437 to 412 MiB and Godot's from 1,416 to 1,136 MiB.
+- **A large block grows in place.** `realloc` to a larger size moved every
+  large block: a fresh span, a copy of the whole block, and the old span left
+  free in the wrong size for the next growth. It now extends the block's
+  span into the bump cursor or into a free span that follows it, when one
+  does and the calling thread owns the segment (`segment::span_grow`). A
+  buffer grown by doubling from the cursor never moves: that shape ran
+  0.97 s and runs 0.87. All platforms.
+- **The wasm module is 807 bytes larger gzipped** (21,432 to 22,239), most of
+  it the growth in place above.
+- **Free spans of two slices (128 KiB) and up are purged**, where it took
+  eight (512 KiB). Measured with the delay in force, medians: OpenTTD 403 MiB
+  at eight, 392 at two; Godot 1,165 at eight, 1,143 at two; same run time.
+  One slice stays exempt: it is every small page a class retires and takes
+  back.
+- New public fields on `Heap`, `Page` and `Segment`: see the semver note above.
+
+- **A short-lived thread costs 14 % fewer allocator instructions** (1,416 a
+  thread on a probe that starts, allocates 16 blocks in, and joins 200
+  threads), and **no system calls of its own** beyond its segment: a new
+  heap's CSPRNG seeds itself at its first draw (most heaps never draw), so
+  the `open`, `read` and `close` of `/dev/urandom` at every thread's first
+  allocation are gone; a dying thread's freed spans are no longer scheduled
+  for a delayed purge (its segment is freed or abandoned next, either way
+  purged), which was four clock reads and a `madvise` a thread; a chunk a
+  segment hands back records how much of it is committed, so the next
+  thread to take it commits none of that again (three `mprotect` a thread);
+  and a collect sweeps only the bin queues that may hold a page.
+- **`realloc` copies up to 128 bytes in line** (was 64), on the global handle
+  and in a first-class heap: opscan's realloc -6.4 % instructions, `Vec`
+  growth -14.1 and -10.4 instructions a step. All platforms where the
+  realloc leaf exists (x86-64 Linux).
+- **`calloc` of memory that was decommitted zeroes nothing.** A free span
+  purged by a decommit reads as zero once committed again (Linux
+  `MADV_DONTNEED`, the Darwin remap, Windows `MEM_DECOMMIT`), and taking it
+  now says so, as fresh memory does: a 256 KiB `calloc` of a purged span
+  skipped a 256 KiB `memset`. The spans a loop reuses inside the purge delay
+  are not purged, and are zeroed as before.
+- **No panic is reachable from an allocation, and `Allocator` methods run
+  without their guard** on x86-64 Linux release builds. The panic sites an
+  `Allocator` method can reach went from 28 to 0
+  (`tools/no-unwind-baseline.txt`), counted in the machine code under fat
+  LTO and, new, under Cargo's default release profile (no LTO, 16 codegen
+  units), which found two sites fat LTO's inlining had hidden. Each site was
+  an index the optimiser could not prove in range: the bin formula and the
+  arena's live chunk count now carry visible bounds, table walks go by
+  pointer, a bin or subprocess id out of range aborts (as a corrupted free
+  list does) instead of panicking, and the CSPRNG's `/dev/urandom` read and
+  the diagnostic writer no longer go through std paths that can panic. With
+  nothing left to guard, `rusty_alloc_api`'s `Allocator` impls drop the
+  guard that turned an unwind into an abort where the scan proves the build
+  (`rusty_alloc::NO_UNWIND_PROVEN`: x86-64 Linux, no debug assertions,
+  `opt-level` 2 or 3, default features): `Vec::new_in(RustyAlloc)` −27.6
+  instructions a step (−1.09 %), now about 1 % below the same work through
+  `#[global_allocator]`, and −28.5 inside a `Heap` (−1.13 %). The guard
+  stays everywhere else, including `opt-level` `s`, `z` and 1, where a few
+  table indexes keep their bounds checks. Every other instrument is
+  unchanged to the instruction (opscan, perl, sqlite, lua, python, the Rust
+  workloads), with identical output.
+- **`rusty_alloc` has a build script.** It reads `OPT_LEVEL` and sets one
+  `cfg`; no dependencies, files or network. It exists only for the line
+  above: no `cfg` names the optimisation level.
+- **Diagnostics go to fd 2 directly on unix**, not through
+  `std::io::stderr()`, whose lock carries panics. Same bytes, unbuffered as
+  before.
+
+### Fixed
+
+- **A resident span that merged with a purged neighbour was never purged.**
+  The merged span was flagged purged, so that reuse would re-commit it, and
+  the purge pass skips flagged spans: the resident part stayed resident
+  until the span was reused. Such a span is now flagged `partly` and stays
+  a purge candidate. At exit of the OpenTTD run above the process held
+  314 MiB committed with 1.4 MiB live; it now holds 86.
+- **An abandoned segment's free spans were not purged by default.** The
+  purge before a dying thread's segment is orphaned read option 30
+  (`guarded_min`, off unless guarded sampling is set) instead of
+  `abandoned_page_purge`, from 0.3.0 on. A dying thread's spans were purged
+  by its teardown collect instead; a segment abandoned with spans freed some
+  other way kept their pages resident until another thread adopted it. It is
+  unconditional now, as `options` documents.
+- **`Heap::visit_blocks` reported a huge block at the wrong address.** The
+  block's start was derived from the end of its reservation, which was right
+  while a huge block's size was the whole reservation and has been wrong
+  since 2.2 made it the size asked for: a 33 MiB block in its 64 MiB of
+  chunks was reported 31 MiB above where it is.
+- **An `options::set` racing the first option read could be lost.** The
+  thread that reads an option first parses the environment and writes the
+  whole option table; another thread that called `set` while that pass was
+  running had its value overwritten with the default. The pass now fills
+  only options nobody has set, so an explicit `set` always wins, with the
+  environment still taking precedence over the built-in defaults. Seen as a
+  one-in-five failure of `tests/heaps.rs` on Windows; `get` and `set` are
+  unchanged.
+
 ## [2.6.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.5.0...rusty_alloc-v2.6.0) - 2026-11-13
 
 ### Fixed

@@ -37,6 +37,47 @@ fn heaps_arenas_subprocs_options() {
         });
         assert!(ok);
         assert_eq!(seen, 400, "visitor missed blocks");
+        // A huge block is visited where it is. Its reservation is whole
+        // 32 MiB chunks, so a 33 MiB block ends 31 MiB short of it, and the
+        // visitor used to derive the start from the reservation's end.
+        let refused = rusty_alloc::stats::commit_failures();
+        let huge_size = 33 << 20;
+        let huge = hmalloc(h1, huge_size);
+        assert!(!huge.is_null());
+        // First and last byte: the block is backed to its end.
+        huge.write(0x11);
+        huge.add(huge_size - 1).write(0x22);
+        let mut huge_seen = false;
+        let ok = (*(*h1).heap.get()).visit_blocks(true, &mut |_area, block, sz| {
+            if sz >= huge_size {
+                assert_eq!(block, huge, "a huge block was visited somewhere else");
+                huge_seen = true;
+            }
+            true
+        });
+        assert!(ok && huge_seen, "the visitor missed the huge block");
+        assert_eq!(huge.read(), 0x11);
+        assert_eq!(huge.add(huge_size - 1).read(), 0x22);
+        alloc::free(huge);
+        // The chunks go back usable: the next huge block is written whole.
+        let again = hmalloc(h1, 60 << 20);
+        assert!(!again.is_null());
+        core::ptr::write_bytes(again, 0x33, 60 << 20);
+        alloc::free(again);
+        // That block took the chunks committed whole and gave back the tail
+        // past its end. The tail is committed again when it is freed: a
+        // longer block in the same chunks is written to its last byte.
+        let longer = hmalloc(h1, 62 << 20);
+        assert!(!longer.is_null());
+        core::ptr::write_bytes(longer, 0x44, 62 << 20);
+        alloc::free(longer);
+        // And none of those frees had to retire its chunks: a tail restored
+        // short leaves the range unusable, which the free notices and counts.
+        assert_eq!(
+            rusty_alloc::stats::commit_failures(),
+            refused,
+            "a freed huge block's chunks could not be made whole again"
+        );
         // contains/check_owned
         let (probe, _) = blocks[200];
         assert!(alloc::heap_contains_block(h1, probe));
