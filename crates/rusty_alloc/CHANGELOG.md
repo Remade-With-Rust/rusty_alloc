@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Windows: arena adoption no longer joins two OS reservations into one
+  arena.** `adopt_os_block` extended an arena with a block that ended up
+  right after it, as it should on wasm, where consecutive `memory.grow`
+  blocks are one region. On Windows two back-to-back `VirtualAlloc`
+  reservations stay separate, and one `MEM_COMMIT` cannot span them, so a
+  multi-chunk run claimed across the seam failed to commit
+  (`ERROR_INVALID_ADDRESS`) and the block fell back to the OS. Only tests
+  adopt on Windows; this was the intermittent CI failure of
+  `a_huge_buffer_loop_under_a_delay_never_purges_until_collected` (5 in 40
+  local runs of the `ra_shared_light_heap` build, 0 in 80 with the fix).
+  Adjacent blocks now get arenas of their own on Windows.
+
+## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.0...rusty_alloc-v2.7.1) - 2026-12-10
+
+### Fixed
+
 - **Windows: a thread that allocated while it was exiting left a heap
   behind.** The exit hook is an FLS callback, and Windows runs other code
   on a dying thread after it: the callbacks of FLS slots created later,
