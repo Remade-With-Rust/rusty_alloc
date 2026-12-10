@@ -10,6 +10,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rusty_alloc::types::SEGMENT_SIZE;
 use rusty_alloc::{os, prim};
 
+/// The large-page size is asked of the OS on first use, not at startup
+/// (Windows defers `GetLargePageMinimum`). Deferred or not, the cached answer
+/// is the OS's: what `prim::mem_init` reports, never the "not asked" marker.
+#[test]
+fn large_page_size_matches_the_os() {
+    let os_says = prim::mem_init().large_page_size;
+    assert_ne!(
+        os_says,
+        usize::MAX,
+        "mem_init must resolve a deferred query"
+    );
+    assert_eq!(os::large_page_size(), os_says);
+    assert_eq!(
+        os::large_page_size(),
+        os_says,
+        "second read, from the cache"
+    );
+}
+
 #[test]
 fn segment_aligned_alloc() {
     // The load-bearing requirement: 32 MiB-aligned segment reservations

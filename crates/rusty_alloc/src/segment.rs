@@ -757,7 +757,18 @@ unsafe fn restore_for_reuse(seg: *mut Segment) -> bool {
         // order failed on every such free and retired the chunk in place
         // (`recommit_tests::a_freed_guarded_object_recycles_its_chunk_with_purging_on`).
         // Once all of it is committed the protect succeeds either way.
-        if os::commit(cbase, cbytes).is_err() || os::protect(base, bytes, false).is_err() {
+        //
+        // And only a GUARDED segment needs it. The guard page
+        // (`Heap::alloc_guarded`) is the one place a segment's protection is
+        // ever lowered, and it sets `guarded`; a commit leaves its range
+        // read-write on every backend. An unguarded segment got here because
+        // it was purged, and on Windows that is nearly every arena huge free
+        // (the lazy-commit tail trim sets `purged_any`): one `VirtualProtect`
+        // per free that changed nothing (`bench/os-census.sh`, huge 40 MiB:
+        // protect=50 -> 0).
+        if os::commit(cbase, cbytes).is_err()
+            || ((*seg).guarded && os::protect(base, bytes, false).is_err())
+        {
             crate::stats::commit_failed();
             return false;
         }
@@ -2174,6 +2185,18 @@ pub fn huge_alloc(
             if committed < b.size {
                 (*seg).purged_any = true;
                 (*seg).huge_trim = committed;
+                // More than this block can reach came committed: a larger
+                // block left it (`arena::chunk_release_prefix`). Give the
+                // excess back, as for a run that came committed whole, so a
+                // shrinking sequence holds no more commit than before; a
+                // block of the same size inherits exactly its reach and
+                // makes no call at all.
+                if committed > reach
+                    && used < committed
+                    && os::decommit(seg.cast::<u8>().add(used), committed - used).is_ok()
+                {
+                    (*seg).huge_trim = used;
+                }
             } else if used < b.size
                 && os::decommit(seg.cast::<u8>().add(used), b.size - used).is_ok()
             {
@@ -2274,17 +2297,35 @@ pub unsafe fn huge_free(seg: *mut Segment) -> Result<(), PrimError> {
                 (*seg).huge_trim = 0;
             }
         }
-        let usable = !chunked || restore_for_reuse(seg);
+        // A run whose tail past the block is not committed (`huge_trim`, the
+        // lazy-commit trim) goes back AS IT IS: its committed prefix recorded
+        // for the next tenant, the tail left uncommitted. It used to be
+        // committed whole here, so the arena could mark the run committed in
+        // full, and given back again by the next `huge_alloc`: a commit and
+        // a decommit per cycle over memory nothing touched, and the freed run
+        // charged its whole tail while it waited to be purged
+        // (`bench/os-census.sh`, huge 40 MiB x50: commit=51 decommit=49).
+        // A guarded run still takes the restore: its guard page must be
+        // lifted, and Windows' `VirtualProtect` refuses a range that is not
+        // all committed.
+        let keep_prefix = chunked && (*seg).huge_trim != 0 && !(*seg).guarded;
+        let usable = !chunked || keep_prefix || restore_for_reuse(seg);
         if chunked {
+            let n = (*seg).total_size / SEGMENT_SIZE;
+            let pending = crate::OS_PAGES && delay > 0;
             if !usable {
                 if crate::arena::owns(seg.cast()) {
                     return Ok(());
                 }
+            } else if keep_prefix {
+                if crate::arena::chunk_release_prefix(seg.cast(), n, (*seg).huge_trim, pending) {
+                    return Ok(());
+                }
             } else if crate::arena::chunk_release(
                 seg.cast(),
-                (*seg).total_size / SEGMENT_SIZE,
+                n,
                 if was_short { Some(true) } else { None },
-                crate::OS_PAGES && delay > 0,
+                pending,
             ) {
                 return Ok(());
             }

@@ -200,12 +200,37 @@ unsafe fn commit_claimed_part(
         return Some(whole);
     }
     let bytes = bytes.min(whole);
+    // What the run already has committed from its start: the chunks marked
+    // committed, then the prefix stamped on the first that is not
+    // (`chunk_release_prefix`, `chunk_release_part`). A stamp only ever
+    // UNDER-states (a purge that decommits clears it; a release that does
+    // not know clears it), so committing from here never skips a page that
+    // needs it. Only the missing part is committed, and nothing at all when
+    // the last tenant left enough: a huge block freed and allocated again at
+    // the same size used to commit its whole reach every time
+    // (`bench/os-census.sh`, huge 40 MiB x50: commit=51 -> 1).
+    // SAFETY: live descriptor (caller contract); `j < end <= MAX_CHUNKS`.
+    let have = unsafe {
+        let mut have = 0usize;
+        for j in start..end {
+            if (*a).committed[j / WORD_BITS].load(Ordering::Acquire) & (1 << (j % WORD_BITS)) != 0 {
+                have += SEGMENT_SIZE;
+            } else {
+                have += (*a).part[j].load(Ordering::Relaxed) as usize * 4096;
+                break;
+            }
+        }
+        have
+    };
+    if have >= bytes {
+        return Some(have.min(whole));
+    }
     // SAFETY: the run lies inside the arena's reservation (caller contract)
     // and is ours alone while its `used` bits are set. Committing a chunk
     // that already is committed keeps its contents on both platforms.
     unsafe {
         let p = (*a).base.add(start * SEGMENT_SIZE);
-        if os::commit(p, bytes).is_err() {
+        if os::commit(p.add(have), bytes - have).is_err() {
             for j in start..end {
                 (*a).used[j / WORD_BITS].fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
             }
@@ -224,6 +249,85 @@ static ARENAS: [AtomicPtr<Arena>; MAX_ARENAS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS];
 static ARENA_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// The first arena's descriptor, in static storage.
+///
+/// Every process registers an arena at its first allocation (the default 1
+/// GiB reservation), and its descriptor was one more committed OS mapping:
+/// a `VirtualAlloc` (an `mmap` on Unix) at every start, rounded up to whole
+/// pages: 12 KiB of commit for an ~8.6 KB struct (`bench/os-census.sh`,
+/// startup: reserve=3 -> 2). A zeroed static is the same zeroed memory with
+/// no call, and charges only its own size. Only the first: a second static
+/// would be charged to every process that never grows an arena, a memory
+/// trade for a call most processes never make.
+///
+/// Hosted targets only. A firmware's region is counted in single kilobytes
+/// (`docs/plans/finished/small-metal.md`) and a wasm module's statics are
+/// initial linear memory, so there every descriptor keeps its own pages.
+mod first_descriptor {
+    use super::Arena;
+
+    #[cfg(all(any(unix, windows), not(miri)))]
+    mod imp {
+        use super::Arena;
+        use core::cell::UnsafeCell;
+        use core::mem::MaybeUninit;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct Slot(UnsafeCell<MaybeUninit<Arena>>);
+        // SAFETY: the slot is handed to one registration at a time (`TAKEN`)
+        // and is then shared exactly as an OS-mapped descriptor is: through
+        // `ARENAS`, whose fields are atomics or written before publication.
+        unsafe impl Sync for Slot {}
+
+        static SLOT: Slot = Slot(UnsafeCell::new(MaybeUninit::zeroed()));
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+
+        pub(super) fn take() -> Option<*mut Arena> {
+            TAKEN
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+                .then(|| SLOT.0.get().cast::<Arena>())
+        }
+
+        /// # Safety
+        /// `a` came from [`take`] and was never published.
+        pub(super) unsafe fn give_back(a: *mut Arena) {
+            // Zeroed again, so the next `take` hands out fresh memory as
+            // the contract says.
+            // SAFETY: per contract nothing else can reach `a`.
+            unsafe { a.write_bytes(0, 1) };
+            TAKEN.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(not(all(any(unix, windows), not(miri))))]
+    mod imp {
+        use super::Arena;
+
+        pub(super) fn take() -> Option<*mut Arena> {
+            None
+        }
+
+        /// # Safety
+        /// Never called: [`take`] never hands one out.
+        pub(super) unsafe fn give_back(_: *mut Arena) {}
+    }
+
+    /// The static descriptor, zeroed, if no registration holds it.
+    pub(super) fn take() -> Option<*mut Arena> {
+        imp::take()
+    }
+
+    /// Return the static descriptor from a registration that failed.
+    ///
+    /// # Safety
+    /// `a` came from [`take`] and was never published.
+    pub(super) unsafe fn give_back(a: *mut Arena) {
+        // SAFETY: forwarded contract.
+        unsafe { imp::give_back(a) }
+    }
+}
+
 /// Register a region as an arena. `base` must be SEGMENT_SIZE-aligned and
 /// `size` a whole number of chunks; `committed` says the whole region is
 /// committed already. Returns the arena id.
@@ -239,12 +343,19 @@ fn arena_register(
     if chunks == 0 || chunks > MAX_CHUNKS || !base.addr().is_multiple_of(SEGMENT_SIZE) {
         return Err(());
     }
-    // Arena descriptor lives in its own OS pages (never in the allocator).
-    let desc = os::alloc_aligned(core::mem::size_of::<Arena>(), os::page_size(), true, false)
-        .map_err(|_| ())?;
-    let a: *mut Arena = desc.ptr.cast();
-    // SAFETY: fresh zeroed mapping; the bitmap words' zero bit-pattern is valid, so
-    // only the scalar fields need writing.
+    // Arena descriptor lives in static storage (the first) or its own OS pages
+    // (the rest); never in the allocator.
+    let (a, desc): (*mut Arena, Option<os::OsBlock>) = match first_descriptor::take() {
+        Some(a) => (a, None),
+        None => {
+            let d = os::alloc_aligned(core::mem::size_of::<Arena>(), os::page_size(), true, false)
+                .map_err(|_| ())?;
+            (d.ptr.cast(), Some(d))
+        }
+    };
+    // SAFETY: fresh zeroed memory either way (a zeroed static nobody else has
+    // claimed, or a fresh mapping); the bitmap words' zero bit-pattern is
+    // valid, so only the scalar fields need writing.
     unsafe {
         (*a).base = base;
         (*a).size = size;
@@ -263,9 +374,16 @@ fn arena_register(
     loop {
         let id = ARENA_COUNT.load(Ordering::Acquire);
         if id >= MAX_ARENAS {
-            // SAFETY: `desc` is the descriptor mapping allocated above and
-            // never published (no `ARENAS` slot names it).
-            let _ = unsafe { os::free(desc) };
+            match desc {
+                Some(d) => {
+                    // SAFETY: `d` is the descriptor mapping allocated above
+                    // and never published (no `ARENAS` slot names it).
+                    let _ = unsafe { os::free(d) };
+                }
+                // SAFETY: `a` is the static descriptor `take` handed out
+                // above, never published.
+                None => unsafe { first_descriptor::give_back(a) },
+            }
             return Err(());
         }
         if ARENA_COUNT
@@ -635,7 +753,16 @@ pub fn chunk_alloc_n_part(
         Err(CommitRefused) => return None, // as in `chunk_alloc`
         Ok(None) => {}
     }
-    if restrict_id >= 0 || !reserve_default_arena_on_miss() {
+    // A fresh default arena is `arena_reserve` (1 GiB) rounded up to whole
+    // chunks, as `reserve_os_memory_ex` reserves it: a longer run can never
+    // come from it. Reserving one anyway cost a descriptor and a reservation
+    // per such allocation (`bench/os-census.sh`, huge 2 GiB x3: two of every
+    // five reserves), took an arena slot for good (`MAX_ARENAS`), and the
+    // request went to the OS regardless.
+    if restrict_id >= 0
+        || n > crate::options::get_size(23).div_ceil(SEGMENT_SIZE)
+        || !reserve_default_arena_on_miss()
+    {
         return None;
     }
     chunk_alloc_n_inner(restrict_id, n, bytes).ok().flatten()
@@ -819,24 +946,41 @@ pub fn chunk_free_n(p: *mut u8, n: usize) -> bool {
 /// of the caller purging them now. True when the address belonged to an
 /// arena.
 pub fn chunk_release(p: *mut u8, n: usize, committed: Option<bool>, pending: bool) -> bool {
-    chunk_release_ex(p, n, committed, pending, 0)
+    chunk_release_ex(p, n, committed, pending, None)
 }
 
 /// Return one chunk whose first `bytes` bytes are committed and whose rest is
 /// not (`bytes` below the chunk, a multiple of 4 KiB). `pending` as in
 /// [`chunk_release`]. True when the address was an arena's.
 pub fn chunk_release_part(p: *mut u8, bytes: usize, pending: bool) -> bool {
-    chunk_release_ex(p, 1, Some(false), pending, (bytes / 4096) as u32)
+    chunk_release_ex(p, 1, Some(false), pending, Some(bytes))
 }
 
-/// [`chunk_release`], recording `part_pages` as the first chunk's committed
-/// prefix and clearing every other chunk's.
+/// [`chunk_release_part`] for a run of `n` chunks: the first `bytes` bytes
+/// (a multiple of 4 KiB) are committed and the rest is not. The chunks it
+/// covers whole go back committed, the one it ends in with that prefix
+/// recorded, and the rest uncommitted, so the next tenant commits only what
+/// it reaches and does not already have ([`commit_claimed_part`]).
+///
+/// A huge block's run, whose tail past the block was never committed (or was
+/// given back): it used to be committed whole again at every free so that
+/// this could say "committed in full", and given back again at the next
+/// allocation. Two calls per cycle for memory nothing touched
+/// (`bench/os-census.sh`, huge 40 MiB x50: commit=51 decommit=49).
+pub fn chunk_release_prefix(p: *mut u8, n: usize, bytes: usize, pending: bool) -> bool {
+    chunk_release_ex(p, n, None, pending, Some(bytes))
+}
+
+/// [`chunk_release`]. With `prefix`, the run's committed bytes from its start
+/// set the `committed` bits and `part` stamps instead of `committed` (whole
+/// chunks committed, the chunk the prefix ends in stamped, the rest neither);
+/// without it every `part` stamp is cleared.
 fn chunk_release_ex(
     p: *mut u8,
     n: usize,
     committed: Option<bool>,
     pending: bool,
-    part_pages: u32,
+    prefix: Option<usize>,
 ) -> bool {
     // Zero / overflowing `n` is false, not `start..start+n` OOB on the bitmap
     // (OH-rusty_alloc-25).
@@ -863,20 +1007,43 @@ fn chunk_release_ex(
     // `committed` bits or stamps until the `used` release below publishes
     // them.
     unsafe {
-        if let (true, Some(full)) = (crate::OS_PAGES, committed) {
-            for j in start..end {
-                let w = &(*a).committed[j / WORD_BITS];
-                if full {
-                    w.fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+        if let Some(bytes) = prefix {
+            // Per chunk: covered whole (committed, no stamp), the one the
+            // prefix ends in (its pages stamped), or past it (neither). The
+            // stamps are written before the `used` release below publishes
+            // the chunks.
+            for (k, j) in (start..end).enumerate() {
+                let lo = k * SEGMENT_SIZE;
+                let whole = bytes >= lo + SEGMENT_SIZE;
+                if crate::OS_PAGES {
+                    let w = &(*a).committed[j / WORD_BITS];
+                    if whole {
+                        w.fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+                    } else {
+                        w.fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
+                    }
+                }
+                let pages = if whole {
+                    0
                 } else {
-                    w.fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
+                    (bytes.saturating_sub(lo) / 4096) as u32
+                };
+                (*a).part[j].store(pages, Ordering::Relaxed);
+            }
+        } else {
+            if let (true, Some(full)) = (crate::OS_PAGES, committed) {
+                for j in start..end {
+                    let w = &(*a).committed[j / WORD_BITS];
+                    if full {
+                        w.fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+                    } else {
+                        w.fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
+                    }
                 }
             }
-        }
-        // The committed prefix, for the next tenant. Written before the
-        // `used` release below publishes the chunk.
-        for j in start..end {
-            (*a).part[j].store(if j == start { part_pages } else { 0 }, Ordering::Relaxed);
+            for j in start..end {
+                (*a).part[j].store(0, Ordering::Relaxed);
+            }
         }
         if crate::OS_PAGES && pending {
             let now = now_ms();

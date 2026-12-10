@@ -682,18 +682,88 @@ fn heap_box_cache_put(hb: *mut HeapBox) -> bool {
     false
 }
 
+/// The first heap's box on a hosted target, in static storage.
+///
+/// Every process creates a heap at its first allocation, and its box was one
+/// more committed OS mapping: a `VirtualAlloc` (an `mmap` on Unix) at every
+/// start, a 4 KiB page of commit for a 3,392-byte struct
+/// (`bench/os-census.sh`, startup: reserve=2 -> 1). A static is the same
+/// memory with no call, and charges only its size. Like the firmware's
+/// static (`prim::fixed::take_first_heap_box`) it is never cached and never
+/// freed: a heap torn down from it leaves it idle.
+///
+/// Hosted targets only; a wasm module's statics are initial linear memory.
+mod hosted_first_box {
+    use super::HeapBox;
+
+    #[cfg(all(any(unix, windows), not(miri)))]
+    mod imp {
+        use super::HeapBox;
+        use core::cell::UnsafeCell;
+        use core::mem::MaybeUninit;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct Slot(UnsafeCell<MaybeUninit<HeapBox>>);
+        // SAFETY: handed out once (`TAKEN`), then shared exactly as a
+        // page-backed box is: through the registry and the owner's TLS.
+        unsafe impl Sync for Slot {}
+
+        static SLOT: Slot = Slot(UnsafeCell::new(MaybeUninit::uninit()));
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+
+        pub(super) fn take() -> Option<*mut HeapBox> {
+            (!TAKEN.load(Ordering::Relaxed) && !TAKEN.swap(true, Ordering::AcqRel))
+                .then(|| SLOT.0.get().cast::<HeapBox>())
+        }
+
+        pub(super) fn is(hb: *const HeapBox) -> bool {
+            core::ptr::eq(hb, SLOT.0.get().cast_const().cast())
+        }
+    }
+
+    #[cfg(not(all(any(unix, windows), not(miri))))]
+    mod imp {
+        use super::HeapBox;
+
+        pub(super) fn take() -> Option<*mut HeapBox> {
+            None
+        }
+
+        pub(super) fn is(_: *const HeapBox) -> bool {
+            false
+        }
+    }
+
+    /// The static box, uninitialised, the first time; `None` after.
+    pub(super) fn take() -> Option<*mut HeapBox> {
+        imp::take()
+    }
+
+    /// Whether `hb` is the static box (storage that is never cached or freed).
+    pub(super) fn is(hb: *const HeapBox) -> bool {
+        imp::is(hb)
+    }
+}
+
+/// A box that is static storage, never cached or freed: the firmware's
+/// first, or a hosted target's first.
+fn is_static_heap_box(hb: *const HeapBox) -> bool {
+    (crate::ONE_REGION && prim::fixed::is_first_heap_box(hb)) || hosted_first_box::is(hb)
+}
+
 fn create_heap_uninstalled(tag: i32, allow_destroy: bool, arena_id: i32) -> *mut HeapBox {
     let size = core::mem::size_of::<HeapBox>();
     // On a one-region target the FIRST descriptor is a static of the fixed
     // backend's, so that a firmware's region is whole segments and needs no
     // page carved out of it — the page is what made an aligned container of
     // the region pad itself out to the next segment
-    // (`docs/plans/finished/region-alignment-bug.md` §7). Every later heap,
-    // and every heap on a hosted target, takes a page as before.
+    // (`docs/plans/finished/region-alignment-bug.md` §7). On a hosted target
+    // the first box is a static too (`hosted_first_box`). Every later heap
+    // takes a page as before.
     let first = if crate::ONE_REGION {
         prim::fixed::take_first_heap_box()
     } else {
-        None
+        hosted_first_box::take()
     };
     let hb: *mut HeapBox = match first {
         Some(p) => p,
@@ -1182,8 +1252,7 @@ unsafe fn thread_done_one(hb: *mut HeapBox) {
         heaps_unregister(hb);
         // A static first box is not a page and is never cached; any other
         // box is cached when there is room, and unmapped otherwise.
-        let kept =
-            (crate::ONE_REGION && prim::fixed::is_first_heap_box(hb)) || heap_box_cache_put(hb);
+        let kept = is_static_heap_box(hb) || heap_box_cache_put(hb);
         if !kept {
             let size = core::mem::size_of::<HeapBox>();
             let blockdesc = os::OsBlock {
@@ -1326,7 +1395,7 @@ unsafe fn release_heap_box(hb: *mut HeapBox) {
     // A first-class heap created before the first allocation would have been
     // handed the fixed backend's static descriptor; that is not a page and
     // must not be returned to the region.
-    if crate::ONE_REGION && prim::fixed::is_first_heap_box(hb) {
+    if is_static_heap_box(hb) {
         return;
     }
     if heap_box_cache_put(hb) {

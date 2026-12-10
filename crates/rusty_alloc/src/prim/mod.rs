@@ -8,6 +8,9 @@
 
 #[cfg(all(windows, not(miri)))]
 mod windows;
+
+/// OS-call census (`--cfg ra_os_census`); empty otherwise.
+pub mod census;
 #[cfg(all(windows, not(miri)))]
 use windows as sys;
 
@@ -93,7 +96,34 @@ pub struct Alloc {
 
 /// Query static memory configuration.
 pub fn mem_init() -> MemConfig {
+    let mut cfg = sys::mem_init();
+    if cfg.large_page_size == LARGE_PAGE_SIZE_DEFERRED {
+        cfg.large_page_size = large_page_size_query();
+    }
+    cfg
+}
+
+/// [`mem_init`] as `os::config_init` takes it: `large_page_size` may be
+/// [`LARGE_PAGE_SIZE_DEFERRED`], for `os::large_page_size` to ask on first use.
+pub(crate) fn mem_init_deferred() -> MemConfig {
     sys::mem_init()
+}
+
+/// A backend's "not asked yet" for [`MemConfig::large_page_size`] (Windows:
+/// `GetLargePageMinimum` is a call, and nothing at startup reads the answer).
+/// [`mem_init`] never returns it.
+pub(crate) const LARGE_PAGE_SIZE_DEFERRED: usize = usize::MAX;
+
+/// The deferred large-page query. Only a backend that defers reaches it.
+pub(crate) fn large_page_size_query() -> usize {
+    #[cfg(all(windows, not(miri)))]
+    {
+        sys::large_page_size()
+    }
+    #[cfg(not(all(windows, not(miri))))]
+    {
+        0
+    }
 }
 
 /// Reserve (and optionally commit) `size` bytes aligned to `try_alignment`.
@@ -127,7 +157,7 @@ pub unsafe fn alloc(
 /// # Safety
 /// As [`alloc`]; the block is never passed to [`free`] (or the caller
 /// accepts that up to `alignment` bytes of address space stay reserved).
-#[cfg(all(unix, not(miri), target_pointer_width = "64"))]
+#[cfg(all(any(unix, windows), not(miri), target_pointer_width = "64"))]
 pub unsafe fn reserve_untrimmed(size: usize, alignment: usize) -> Result<Alloc, PrimError> {
     if !alignment.is_power_of_two() {
         return Err(22);
@@ -253,6 +283,20 @@ pub fn getenv(name: &[u8], out: &mut [u8]) -> Option<usize> {
 #[cfg(all(target_os = "linux", not(miri)))]
 pub fn env_for_each(f: impl FnMut(*const u8)) {
     sys::env_for_each(f);
+}
+
+/// Call `f` with the process environment block, UTF-16: `NAME=VALUE` entries,
+/// each NUL-terminated, the block ending in an empty entry. One
+/// `GetEnvironmentStringsW` and its free: the block is a copy, valid only
+/// while `f` runs. `false` (and `f` not called) when Windows returns none.
+///
+/// Windows' answer to [`env_for_each`]: `options.rs` makes one walk of this
+/// instead of 76 `GetEnvironmentVariableA` calls, each of which converts its
+/// name to UTF-16 on the process heap, takes the PEB lock and walks the whole
+/// block (`bench/os-census.sh`: env=76 at every process start).
+#[cfg(all(windows, not(miri)))]
+pub fn env_block_wide(f: impl FnOnce(&[u16])) -> bool {
+    sys::env_block_wide(f)
 }
 
 /// Cheap unique id of the calling thread (the heap-ownership key from M4).
