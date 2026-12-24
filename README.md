@@ -34,7 +34,7 @@ toolchain, no emscripten, no per-platform allocator to qualify.
 
 ```toml
 [dependencies]
-rusty_alloc-api = "2.7"
+rusty_alloc-api = "2.8"
 ```
 
 ```rust
@@ -44,19 +44,20 @@ static ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
 ## Against every allocator it replaces
 
-Every number below is measured and reproducible from this repository. **The
+Every number below is measured, with its harness in `bench/`; the Windows row
+also needs the third-party program it runs. **The
 losses are in the table too**, because you should know where the trade-offs
 are before you ship.
 
 | platform | replaces | result | trade-off |
 |---|---|---|---|
-| **Linux servers & CLIs** | mimalloc | allocator's own instructions **0.44× / 0.68× / 0.71×** on lua / perl / sqlite; whole program 0.96–1.00× | lead is widest in the allocator and narrowest across a whole program, because most instructions in a real program are not the allocator |
+| **Linux servers & CLIs** | mimalloc | allocator's own instructions **0.44× / 0.68× / 0.70×** on lua / perl / sqlite; whole program 0.96–0.995× | lead is widest in the allocator and narrowest across a whole program, because most instructions in a real program are not the allocator |
 | **Linux** | jemalloc | whole program **0.83× / 0.89× / 0.98×** | — |
 | **Linux** | glibc `malloc` | whole program **0.81× / 0.81× / 0.99×** | — |
 | **Rust applications** | the default allocator path | dedicated `GlobalAlloc` and `Allocator` fast paths; `Vec::new_in(RustyAlloc)` runs **1 % below** the same work through `#[global_allocator]` | — |
-| **Windows** | system heap | OpenTTD builds in **0.95×** the Windows heap's time, ninja on par; peak commit **1.07–1.29×** the Windows heap's | commits somewhat more than the Windows heap: freed memory is kept for 10 ms (`purge_delay`) so a loop that frees and reallocates never refaults |
-| **Browser (wasm32)** | `dlmalloc` | churn workload **4.9–7.3× faster**; adds **+2,435 bytes gzipped** to a minimal module | a 2 KB tight alloc/free loop runs **0.55–0.83×** as fast as dlmalloc; small tight loops within noise |
-| **Microcontrollers (ESP32-S3)** | `esp-alloc` | **2.1–3.9× faster** on silicon, flat capacity under churn | needs a **64 KiB** RAM floor vs 8 KiB; held 21 size classes at once vs 24; **357 NULLs** in 50,000 hostile churn allocations vs 0; refuses 64 KiB-aligned requests |
+| **Windows** | system heap | a threaded Rust program (a decompiler reading OpenTTD's executable) runs in **0.95×** the Windows heap's time, on par on the smaller ninja; peak commit **1.07–1.29×** the Windows heap's (2.7.0) | commits somewhat more than the Windows heap: freed memory is kept for 10 ms (`purge_delay`) so a loop that frees and reallocates never refaults |
+| **Browser (wasm32)** | `dlmalloc` | churn workload **6.8–7.7× faster**, a tight 32 B loop **1.6×**, a 2 KB loop **1.06–1.16×** | adds **+5,021 bytes gzipped** to a minimal module; batches of 64 mixed sizes are within noise |
+| **Microcontrollers (ESP32-S3)** | `esp-alloc` | **2.1–3.9× faster** on silicon, flat capacity under churn | needs a **64 KiB** RAM floor vs 8 KiB; held 21 size classes at once vs 24; **357 NULLs** in 50,000 hostile churn allocations vs 0; refuses 64 KiB-aligned requests. Measured September 2026, not repeated for 2.8.0 |
 
 **A double free aborts instead of corrupting**, on the local and cross-thread
 paths, where upstream mimalloc accepts it silently in release builds.
@@ -76,7 +77,7 @@ paths, where upstream mimalloc accepts it silently in release builds.
   counts, not a noisy stopwatch. Every comparison names its harness in
   `bench/`.
 
-> **Current release: `2.7.0`.** The API is stable and follows semver. The
+> **Current release: `2.8.0`.** The API is stable and follows semver. The
 > release history is in `CHANGELOG.md`.
 
 ## Performance (deterministic instruction counts)
@@ -89,8 +90,8 @@ whole-program instructions:
 
 | workload | vs mimalloc | vs jemalloc | vs glibc |
 |---|---:|---:|---:|
-| lua | **0.957** | **0.829** | 0.809 |
-| perl | **0.988** | **0.889** | 0.810 |
+| lua | **0.957** | **0.828** | 0.809 |
+| perl | **0.987** | **0.889** | 0.810 |
 | sqlite | **0.995** | **0.976** | 0.988 |
 
 Whole-program ratios understate the allocator by design, because in a real
@@ -99,36 +100,38 @@ program most instructions are not the allocator. The same runs, decomposed:
 | workload | allocator share | **allocator-only ra/mi** | whole program | floor if our allocator cost zero |
 |---|---:|---:|---:|---:|
 | lua | 3.3 % | **0.44** | 0.957 | 0.92 |
-| perl | 2.7 % | **0.68** | 0.988 | 0.96 |
-| sqlite | 1.2 % | **0.71** | 0.995 | 0.98 |
+| perl | 2.7 % | **0.68** | 0.987 | 0.96 |
+| sqlite | 1.2 % | **0.70** | 0.995 | 0.98 |
 
 Allocator-only instructions are summed by object from the raw callgrind file
 (`bench/icount-arms.sh`), so code inlined from any source file counts.
-Measured 2026-12-02 (2.7.0) against the mimalloc v2.4.5 oracle build and
+Measured 2026-12-23 (2.8.0) against the mimalloc v2.4.5 oracle build and
 jemalloc 5.3.0.
 
 Per operation, `bench/opscan.sh` (instructions per operation, lower is
 better):
 
-| op | 2.2.0 | 2.6.0 | **2.7.0** | Δ since 2.2.0 | vs mimalloc |
+| op | 2.2.0 | 2.7.0 | **2.8.0** | Δ since 2.2.0 | vs mimalloc |
 |---|---:|---:|---:|---:|---:|
+| `big` (4 KiB) alloc + free | 121.00 | 89.00 | **71.01** | −41 % | 0.32× |
+| `mixed` sizes | 110.93 | 85.81 | **73.55** | −34 % | 0.47× |
+| `posix_memalign` | 97.88 | 79.50 | **72.50** | −26 % | 0.39× |
 | cross-thread free (`xthread`) | 113.71 | 65.83 | **65.83** | −42 % | 0.50× |
-| huge (2 MiB) alloc + free | 689.68 | 145.00 | **138.00** | −80 % | 0.003× |
-| `big` (4 KiB) alloc + free | 121.00 | 89.00 | **89.00** | −26 % | 0.40× |
-| `mixed` sizes | 110.93 | 85.80 | **85.81** | −23 % | 0.54× |
-| `calloc` | 107.57 | 83.01 | **83.00** | −23 % | 0.52× |
-| `posix_memalign` | 97.88 | 79.63 | **79.50** | −19 % | 0.42× |
-| `realloc` (grow) | 259.86 | 203.92 | **190.79** | −27 % | 0.38× |
+| huge (2 MiB) alloc + free | 689.68 | 138.00 | **141.00** | −80 % | 0.003× |
+| `calloc` | 107.57 | 83.00 | **83.00** | −23 % | 0.52× |
+| `realloc` (grow) | 259.86 | 190.79 | **191.42** | −26 % | 0.38× |
 | `small` (32 B) alloc + free | 54.39 | 47.07 | **47.07** | −13 % | 0.42× |
 
 All 23 operations in the scan measure below mimalloc. The widest margins are
-the 2 MiB pair (0.003×), blocks above 32 MiB (0.021×) and small `realloc`
-(0.36×); the narrowest are the ones dominated by work any allocator must do or
-by a large live set: `calloc` of 256 KiB (0.97×, the zeroing), `liveset`
+the 2 MiB pair (0.003×), blocks above 32 MiB (0.022×) and 4 KiB to 64 KiB
+blocks (0.32×); the narrowest are the ones dominated by work any allocator must do or
+by a large live set: `calloc` of 4 KiB (0.97×, the zeroing), `liveset`
 (0.86×, 65,536 live objects with a random victim replaced each step) and
-`shbench` (0.83×). Against 2.6.0 the one operation that measurably moved up
-is the block above 32 MiB, +0.4 % (1,138 to 1,143), the cost of committing
-only the part of a giant block that is reached.
+`shbench` (0.85×). What 2.8.0 made dearer is small: 2 MiB and larger blocks
+cost 3 instructions more, a 4 KiB `calloc` 2, a growing `realloc` 0.6, and
+starting and ending a thread 0.2 % more. The gain is in blocks of 1 KiB to
+64 KiB, which no longer take the allocator's general path, and in aligned
+requests.
 
 Process start-up is cheap too: reading the allocator's options walks the
 environment once on Linux, about 25,000 instructions saved on every launch
@@ -140,17 +143,18 @@ Rust deliverables reach the allocator through `GlobalAlloc`, or through the
 `Allocator` trait for a single collection, which the C instruments above never
 exercise. Seven deterministic Rust workloads (`bench/rust-globalalloc.sh`,
 whole-program instructions per 20,000 steps, identical checksums between
-arms, both columns built by Rust 1.100 on 2026-12-02):
+arms, both columns built by Rust 1.100 on 2026-12-23; 2.7.1 stands for the
+main branch just before 2.8.0):
 
-| workload | 2.6.0 | **2.7.0** | Δ |
+| workload | 2.7.1 | **2.8.0** | Δ |
 |---|---:|---:|---:|
-| boxed trees, buffers, `Rc` | 17,468,164 | **17,467,850** | 0.0 % |
-| hash maps, B-trees, strings | 27,078,126 | **27,078,257** | 0.0 % |
-| cache-line-aligned buffers (`realloc`) | 1,216,516 | **1,215,600** | −0.1 % |
-| short-lived threads | 2,617,563 | **2,411,815** | **−7.9 %** |
-| `Vec` growth, `#[global_allocator]` | 50,667,363 | **50,365,884** | −0.6 % |
-| `Vec` growth, `Vec::new_in(RustyAlloc)` | 50,709,569 | **49,856,136** | **−1.7 %** |
-| `Vec` growth, in a first-class `Heap` | 50,486,172 | **49,687,570** | **−1.6 %** |
+| cache-line-aligned buffers (`realloc`) | 1,219,723 | **1,149,239** | **−5.8 %** |
+| `Vec` growth, `#[global_allocator]` | 50,365,808 | **50,294,119** | −0.1 % |
+| `Vec` growth, `Vec::new_in(RustyAlloc)` | 49,856,134 | **49,784,445** | −0.1 % |
+| `Vec` growth, in a first-class `Heap` | 49,687,662 | **49,620,664** | −0.1 % |
+| boxed trees, buffers, `Rc` | 17,467,850 | **17,465,677** | 0.0 % |
+| hash maps, B-trees, strings | 27,077,490 | **27,077,842** | 0.0 % |
+| short-lived threads | 2,416,597 | **2,417,615** | 0.0 % |
 
 Both `Allocator` trait routes are now cheaper than the global one. Where the build
 is proven unable to panic on an allocation (x86-64 Linux, release,
@@ -192,10 +196,11 @@ program.
 
 ### Windows: memory committed
 
-Peak commit charge on real Windows builds (medians of interleaved runs, Rust
-1.100), against the Windows heap and the previous release:
+Peak commit charge of fast-decomp, a third-party threaded Rust decompiler, reading three Windows executables (medians of
+interleaved runs, Rust 1.100; `bench/windows-heap`), against the Windows heap
+and the previous release:
 
-| program, threads | Windows heap | 2.6.0 | **2.7.0** |
+| executable read, threads | Windows heap | 2.6.0 | **2.7.0** |
 |---|---:|---:|---:|
 | ninja, 1 | 17.6 MiB | 34.0 | **21.9** |
 | ninja, 6 | 33.4 MiB | 90.6 | **43.0** |
@@ -205,7 +210,7 @@ Peak commit charge on real Windows builds (medians of interleaved runs, Rust
 Medium pages and a size class's first small page commit as they fill, large
 blocks commit to their last OS page, a segment commits 256 KiB ahead of its
 carve cursor, and a heap gives back free spans it has seen unused for a whole
-`purge_delay`. None of it costs speed: OpenTTD's build runs in 0.95× the
+`purge_delay`. None of it costs speed: the OpenTTD case runs in 0.95× the
 Windows heap's time, and loops that free and reallocate fault exactly as many
 pages as before.
 
@@ -223,7 +228,7 @@ needed:
 | 300 / 40 MiB alternating, 10 rounds | 80 | **39** |
 | 2 GiB alloc/free, 3 rounds | 16–24 | **7** |
 
-Peak commit on the builds above is unchanged within run-to-run noise.
+Peak commit on the runs above is unchanged within run-to-run noise.
 
 ### The `free` fast path
 
@@ -368,9 +373,17 @@ harness floor, with checksums proving both allocators did identical work:
 
 | workload | dlmalloc | rusty_alloc | |
 |---|---:|---:|---|
-| **churn: 64 live blocks, random 8-512 B** | ~71-78 ns | ~10-15 ns | **4.9-7.3x faster** |
-| 2048 B tight alloc/free | ~9-14 ns | ~16-22 ns | 0.55-0.83x |
-| 32 B tight alloc/free, and 64 mixed batched | — | — | within noise |
+| **churn: 64 live blocks, random 8-512 B** | 60-71 ns | 8.4-9.3 ns | **6.8-7.7x faster** |
+| **32 B tight alloc/free** | 5.5-6.3 ns | 3.4-3.9 ns | **1.6x faster** |
+| 2048 B tight alloc/free | 8.3-9.2 ns | 7.5-8.6 ns | 1.06-1.16x |
+| 64 mixed, batched | 7.7-8.3 ns | 7.3-7.9 ns | within noise |
+
+Five runs of `bench/wasm-speed` on 2026-12-23 (2.8.0). The 2 KB loop used to
+be the one we lost, at 0.55-0.83x.
+
+What it costs is download size: **5,021 bytes gzipped** on a minimal module
+(`bench/wasm-min/measure.sh`). The same module took 2,994 in 2.0.2 and 4,737
+in 2.7.1.
 
 **To ship it small:**
 

@@ -11,7 +11,7 @@ cross-thread frees), rebuilt from the design rather than transliterated from
 the C. No C anywhere in the product; the C mimalloc is a development-only
 differential oracle and is never a dependency.
 
-**Current release: `2.7.0`.** The API is stable and follows semver.
+**Current release: `2.8.0`.** The API is stable and follows semver.
 
 > **Upgrade from 2.5.0 or earlier.** 2.6.0 fixed two soundness bugs: a
 > destroyable heap could unmap a dead thread's live blocks, and `Heap::alloc`
@@ -33,30 +33,31 @@ Runs on x86-64 and aarch64 Linux, macOS and Windows, on
 ## Performance (instruction counts, not seconds)
 
 Measured deterministically via callgrind instructions retired, x86-64 Linux,
-`LD_PRELOAD`, Rust 1.100, 2026-12-02 (2.7.0). Ratio = our instructions ÷
+`LD_PRELOAD`, Rust 1.100, 2026-12-23 (2.8.0). Ratio = our instructions ÷
 theirs; **lower is better**:
 
 | workload | vs mimalloc | vs jemalloc | vs glibc |
 |---|---:|---:|---:|
-| lua | **0.957** | **0.829** | 0.809 |
-| perl | **0.988** | **0.889** | 0.810 |
+| lua | **0.957** | **0.828** | 0.809 |
+| perl | **0.987** | **0.889** | 0.810 |
 | sqlite | **0.995** | **0.976** | 0.988 |
 
 Whole programs come in under mimalloc (0.5–4 %), **2–17 % under jemalloc**
 (5.3.0) and up to 19 % under glibc. Counting only the allocator's own
-instructions, rusty_alloc executes **0.44× (lua), 0.68× (perl) and 0.71×
+instructions, rusty_alloc executes **0.44× (lua), 0.68× (perl) and 0.70×
 (sqlite)** of mimalloc's (v2.4.5).
 
 The per-operation scan measures **below mimalloc on all 23 operations**:
-huge (2 MiB) **0.003×**, blocks above 32 MiB **0.021×**, small `realloc`
-**0.36×**, `realloc` **0.38×**, med **0.39×**, `aligned_alloc` **0.39×**,
-big and large **0.40×**, small and `posix_memalign` **0.42×**, small_touch
-**0.45×**, xthread **0.50×**, calloc **0.52×**, mixed **0.54×**, new_batch
+huge (2 MiB) **0.003×**, blocks above 32 MiB **0.022×**, big and large
+(4 KiB and up) **0.32×**, `aligned_alloc` **0.35×**, small `realloc`
+**0.36×**, `realloc` **0.38×**, med and `posix_memalign` **0.39×**, small
+**0.42×**, small_touch **0.45×**, mixed **0.47×**, xthread **0.50×**, calloc
+**0.52×**, new_batch
 **0.70×**, usable **0.74×**, batch lifo/fifo **0.80×**, calloc_batch
 **0.82×**. On workloads with a real working set it is `liveset` **0.86×**
 (65,536 live objects, a random victim replaced each step), `shbench`
-**0.83×** (bulk batches released in waves) and `xthread` **0.50×** (every
-free performed by a non-owning thread). The narrowest is a 256 KiB `calloc`,
+**0.85×** (bulk batches released in waves) and `xthread` **0.50×** (every
+free performed by a non-owning thread). The narrowest is a 4 KiB `calloc`,
 **0.97×**, where zeroing the memory is most of the work.
 
 `free`'s fast path is **17 instructions against mimalloc's 25**. Resolving a
@@ -65,9 +66,10 @@ pointers in the segment header, and each page carries an owner word that
 holds its thread's id only while the page is plain, so one load and one
 compare answer both "is this my page" and "is it plain".
 
-**Windows commit charge** on real builds is within **1.07–1.29×** of the
-Windows heap (ninja, OpenTTD, Godot editor; 2.6.0 measured 1.4–2.7×), with
-OpenTTD's build running in 0.95× the Windows heap's time. Medium pages and a
+**Windows commit charge** of a threaded Rust decompiler is within
+**1.07–1.29×** of the Windows heap (reading the executables of ninja, OpenTTD
+and the Godot editor; 2.6.0 measured 1.4–2.7×), with the OpenTTD case running
+in 0.95× the Windows heap's time (2.7.0). Medium pages and a
 size class's first small page commit as they fill, and a heap gives back
 free spans it has seen unused for a whole `purge_delay`.
 
