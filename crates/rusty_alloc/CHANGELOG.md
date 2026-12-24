@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.8.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.1...rusty_alloc-v2.8.0) - 2026-12-23
+## [2.8.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.1...rusty_alloc-v2.8.0) - 2026-12-24
 
 ### Changed
 

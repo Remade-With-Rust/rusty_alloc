@@ -67,9 +67,9 @@ holds its thread's id only while the page is plain, so one load and one
 compare answer both "is this my page" and "is it plain".
 
 **Windows commit charge** of a threaded Rust decompiler is within
-**1.07–1.29×** of the Windows heap (reading the executables of ninja, OpenTTD
+**1.06–1.27×** of the Windows heap (reading the executables of ninja, OpenTTD
 and the Godot editor; 2.6.0 measured 1.4–2.7×), with the OpenTTD case running
-in 0.95× the Windows heap's time (2.7.0). Medium pages and a
+in 0.94× the Windows heap's time (2.8.0). Medium pages and a
 size class's first small page commit as they fill, and a heap gives back
 free spans it has seen unused for a whole `purge_delay`.
 

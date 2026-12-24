@@ -55,7 +55,7 @@ are before you ship.
 | **Linux** | jemalloc | whole program **0.83× / 0.89× / 0.98×** | — |
 | **Linux** | glibc `malloc` | whole program **0.81× / 0.81× / 0.99×** | — |
 | **Rust applications** | the default allocator path | dedicated `GlobalAlloc` and `Allocator` fast paths; `Vec::new_in(RustyAlloc)` runs **1 % below** the same work through `#[global_allocator]` | — |
-| **Windows** | system heap | a threaded Rust program (a decompiler reading OpenTTD's executable) runs in **0.95×** the Windows heap's time, on par on the smaller ninja; peak commit **1.07–1.29×** the Windows heap's (2.7.0) | commits somewhat more than the Windows heap: freed memory is kept for 10 ms (`purge_delay`) so a loop that frees and reallocates never refaults |
+| **Windows** | system heap | a threaded Rust program (a decompiler reading OpenTTD's executable) on six threads runs in **0.94×** the Windows heap's time (the same program twice: 0.98×); the largest and the single-threaded case are within noise; peak commit **1.06–1.27×** the Windows heap's | commits somewhat more than the Windows heap: freed memory is kept for 10 ms (`purge_delay`) so a loop that frees and reallocates never refaults |
 | **Browser (wasm32)** | `dlmalloc` | churn workload **6.8–7.7× faster**, a tight 32 B loop **1.6×**, a 2 KB loop **1.06–1.16×** | adds **+5,021 bytes gzipped** to a minimal module; batches of 64 mixed sizes are within noise |
 | **Microcontrollers (ESP32-S3)** | `esp-alloc` | **2.1–3.9× faster** on silicon, flat capacity under churn | needs a **64 KiB** RAM floor vs 8 KiB; held 21 size classes at once vs 24; **357 NULLs** in 50,000 hostile churn allocations vs 0; refuses 64 KiB-aligned requests. Measured September 2026, not repeated for 2.8.0 |
 
