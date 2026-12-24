@@ -279,12 +279,35 @@ run_case "a written span merged into a zero one is not zero" \
   's/                \(\*lstart\)\.free_is_zero = false;\n//' \
   "--lib commit_footprint_tests::a_decommitted_span_is_reported_zero_and_is"
 
-# The realloc leaf's 65..=128-byte arm copies the whole block (x86-64 Linux,
-# where the leaf exists; the same test passes trivially elsewhere).
+# The realloc leaf's 65..=128-byte arm copies the whole block.
 run_case "the realloc leaf's 128-byte arm keeps every byte" \
   "crates/rusty_alloc/src/alloc.rs" \
-  's/core::ptr::copy_nonoverlapping\(p\.add\(copy - 64\), np\.add\(copy - 64\), 64\);\n                \} else \{\n                    copy_small\(p, np, copy\);\n                \}\n                stat_realloc\(false\);\n                return free_moved\(p, pg, np\);\n            \}\n        \}\n        realloc_move_out/core::ptr::copy_nonoverlapping(p.add(copy - 65), np.add(copy - 65), 64);\n                } else {\n                    copy_small(p, np, copy);\n                }\n                stat_realloc(false);\n                return free_moved(p, pg, np);\n            }\n        }\n        realloc_move_out/' \
+  's/core::ptr::copy_nonoverlapping\(p\.add\(copy - 64\), np\.add\(copy - 64\), 64\);\n                \} else \{\n                    copy_small\(p, np, copy\);\n                \}\n                stat_realloc\(false\);\n                return free_moved\(p, pg, np\);\n            \}\n        \}\n        if ONE_ORDER/core::ptr::copy_nonoverlapping(p.add(copy - 65), np.add(copy - 65), 64);\n                } else {\n                    copy_small(p, np, copy);\n                }\n                stat_realloc(false);\n                return free_moved(p, pg, np);\n            }\n        }\n        if ONE_ORDER/' \
   "--release --test alloc_core realloc_keeps_every_byte"
+
+# A medium miss that finds the collect countdown at zero must run the
+# heartbeat. Serving the block without it left the swap refused for good, so
+# the short path switched itself off after 10,000 trips.
+run_case "a medium miss at a zero countdown runs the heartbeat" \
+  "crates/rusty_alloc/src/heap.rs" \
+  's/        if self\.generic_countdown == 0 \{\n            self\.heartbeat\(\);\n            return self\.malloc_generic_once\(size\);\n        \}\n        self\.stats\.generic/        self.stats.generic/' \
+  "--release --test medium a_medium_loop_stays_off_the_generic_path"
+
+# The aligned path tests the block's own address, on the pop and on the swap.
+run_case "an aligned pop checks the block's address" \
+  "crates/rusty_alloc/src/alloc.rs" \
+  's/if b\.addr\(\) & mask == 0 \{/if b.addr() | mask != 0 {/' \
+  "--release --test aligned_and_move"
+run_case "an aligned swap checks the block's address" \
+  "crates/rusty_alloc/src/alloc.rs" \
+  's/else if \(\*p\)\.local_free\.addr\(\) & mask == 0/else if (*p).local_free.addr() | mask != 0/' \
+  "--release --test aligned_and_move"
+
+# The moving realloc frees the block it moved out of, not the one it returns.
+run_case "the moving realloc frees the old block" \
+  "crates/rusty_alloc/src/alloc.rs" \
+  's/(unsafe fn free_moved\(.*?page_link_local\(pg, )p\.cast/$1np.cast/s' \
+  "--release --test aligned_and_move"
 
 echo
 if ((fail > 0)); then
