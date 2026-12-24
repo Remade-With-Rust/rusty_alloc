@@ -1045,15 +1045,16 @@ fn chunk_release_ex(
                 (*a).part[j].store(0, Ordering::Relaxed);
             }
         }
-        let mut due = None;
-        if crate::OS_PAGES && pending {
+        let due = if crate::OS_PAGES && pending {
             let now = now_ms();
             for j in start..end {
                 (*a).freed_ms[j].store(now, Ordering::Relaxed);
                 (*a).purge_pending[j / WORD_BITS].fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
             }
-            due = Some(now.wrapping_add(delay_ms()));
-        }
+            Some(now.wrapping_add(delay_ms()))
+        } else {
+            None
+        };
         for j in start..end {
             (*a).used[j / WORD_BITS].fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
         }
