@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a_huge_buffer_loop_under_a_delay_never_purges_until_collected` (5 in 40
   local runs of the `ra_shared_light_heap` build, 0 in 80 with the fix).
   Adjacent blocks now get arenas of their own on Windows.
+- **A freed segment could miss its delayed purge.** With a positive
+  `purge_delay`, returning a segment armed the arena's deadline just before
+  the segment read as free. A purge pass on another thread that came due in
+  between took the deadline and skipped the segment as in use, so it stayed
+  resident until a later release armed the arena again; a forced `collect`
+  skipped it too. The deadline is now armed last.
 
 ## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.0...rusty_alloc-v2.7.1) - 2026-12-10
 

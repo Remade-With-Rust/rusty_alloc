@@ -18,6 +18,8 @@ cp target/release/fast-decomp.exe ../system.exe
 cargo build --release -p fd-cli --features rusty-alloc \
   --config 'patch.crates-io.rusty_alloc-api.path="PATH/TO/rusty_alloc/crates/rusty_alloc_api"'
 cp target/release/fast-decomp.exe ../ra.exe
+# If Cargo.lock already names a rusty_alloc-api, run `cargo update` for it with the
+# same --config first: a locked version wins and the patch is silently unused.
 python ab.py ../corpus 7 system=../system.exe ra=../ra.exe system-b=../system.exe
 ```
 

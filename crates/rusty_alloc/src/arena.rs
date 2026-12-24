@@ -1045,16 +1045,25 @@ fn chunk_release_ex(
                 (*a).part[j].store(0, Ordering::Relaxed);
             }
         }
+        let mut due = None;
         if crate::OS_PAGES && pending {
             let now = now_ms();
             for j in start..end {
                 (*a).freed_ms[j].store(now, Ordering::Relaxed);
                 (*a).purge_pending[j / WORD_BITS].fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
             }
-            arm(&*a, now.wrapping_add(delay_ms()));
+            due = Some(now.wrapping_add(delay_ms()));
         }
         for j in start..end {
             (*a).used[j / WORD_BITS].fetch_and(!(1 << (j % WORD_BITS)), Ordering::AcqRel);
+        }
+        // Armed only once the chunks read as free. Armed before that, a pass
+        // that came due in between took the deadline, skipped the chunks as
+        // in use, and left them pending with no deadline: resident until some
+        // later release armed the arena again, and a forced pass skips an
+        // arena that has none.
+        if let Some(due) = due {
+            arm(&*a, due);
         }
     }
     true
@@ -1609,9 +1618,25 @@ mod commit_tests {
         }
     }
 
+    /// Claim the arena's one chunk. Another test's pass may hold it for the
+    /// length of a purge, so a failed claim is retried for a while.
+    fn claim_only_chunk(id: i32) -> *mut u8 {
+        for _ in 0..5_000 {
+            if let Some((p, _)) = chunk_alloc(id) {
+                return p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the arena's one chunk never became free");
+    }
+
     /// A chunk returned pending stays resident and committed until it has
     /// been free for `purge_delay`; a forced pass purges it at once, and a
     /// decommit leaves it marked uncommitted for its next tenant.
+    ///
+    /// Asserted on the chunk's state, not on what one `purge_due` call
+    /// returns: the heaps of tests running in parallel make passes of their
+    /// own, and whichever pass gets there first does the work.
     #[test]
     #[cfg_attr(miri, ignore)] // real time: the mock prim's clock counts calls
     fn a_pending_chunk_is_purged_after_the_delay_or_when_forced() {
@@ -1619,43 +1644,61 @@ mod commit_tests {
         let _g = adopt_tests::lock();
         let id = reserve_os_memory_ex(SEGMENT_SIZE, true, false, true).expect("committed arena");
         crate::options::set(15, 60_000);
-        let (p, _) = chunk_alloc(id).expect("claim");
-        // SAFETY: a claimed chunk of our own arena.
-        unsafe { p.write_bytes(0x5A, 4096) };
-        assert!(chunk_release(p, 1, None, true));
-        assert!(is_pending(id, p) && is_committed(id, p));
-        assert_eq!(
-            purge_due(false),
-            0,
-            "a pending chunk was purged before its delay"
-        );
-        assert!(is_pending(id, p));
+        // Not due: an unforced pass leaves it alone. Another test's forced
+        // pass may purge it in between, so one round of a few must hold; a
+        // pass that ignored the delay would fail every round.
+        let mut held = None;
+        for _ in 0..50 {
+            let p = claim_only_chunk(id);
+            // SAFETY: a claimed chunk of our own arena; `chunk_alloc`
+            // committed it.
+            unsafe { p.write_bytes(0x5A, 4096) };
+            assert!(chunk_release(p, 1, None, true));
+            purge_due(false);
+            if is_pending(id, p) && is_committed(id, p) {
+                held = Some(p);
+                break;
+            }
+        }
+        let p = held.expect("a pending chunk was purged before its delay");
 
         // Forced: purged now. Decommit is the default `purge_decommits`.
-        assert!(
-            purge_due(true) >= 1,
-            "a forced pass did not purge the chunk"
-        );
-        assert!(!is_pending(id, p), "the purged chunk is still pending");
+        // Bounded, because a pass already under way has the arena's deadline.
+        for _ in 0..5_000 {
+            purge_due(true);
+            if !is_pending(id, p) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!is_pending(id, p), "a forced pass did not purge the chunk");
         assert_eq!(
             is_committed(id, p),
             !crate::options::is_enabled(5),
             "a decommitted chunk kept its committed bit"
         );
 
-        // Due: freed under a 1 ms delay, purged by an unforced pass after it.
+        // Due: freed under a 1 ms delay, purged by unforced passes after it,
+        // every time, whoever's pass meets the release half-way.
         crate::options::set(15, 1);
-        let (q, _) = chunk_alloc(id).expect("re-claim");
-        assert_eq!(q, p, "the arena has one chunk");
-        // SAFETY: as above; `chunk_alloc` committed it again.
-        unsafe { q.write_bytes(0xA5, 4096) };
-        assert!(chunk_release(q, 1, None, true));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(
-            purge_due(false) >= 1,
-            "an expired pending chunk was not purged"
-        );
-        assert!(!is_pending(id, q));
+        for round in 0..20 {
+            let q = claim_only_chunk(id);
+            assert_eq!(q, p, "the arena has one chunk");
+            // SAFETY: as above; `chunk_alloc` committed it again.
+            unsafe { q.write_bytes(0xA5, 4096) };
+            assert!(chunk_release(q, 1, None, true));
+            for _ in 0..5_000 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                purge_due(false);
+                if !is_pending(id, q) {
+                    break;
+                }
+            }
+            assert!(
+                !is_pending(id, q),
+                "an expired pending chunk was not purged (round {round})"
+            );
+        }
         crate::options::set(15, -1);
     }
 }
