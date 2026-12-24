@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.1...rusty_alloc-v2.8.0) - 2026-12-24
+
+### Changed
+
+- **Blocks of 1 KiB to 64 KiB no longer take the general path.** They are
+  served from the front page of their own queue, as small sizes are from the
+  direct table: 57 to 34 instructions on Windows, 89 to 71 for an
+  allocate-and-free pair on x86-64 Linux, 128 to 78 units of wasmtime fuel
+  on wasm.
+- **The moving `realloc` runs without a stack frame on every target**, not
+  only x86-64 Linux: 100 to 200 bytes takes 110 to 70 instructions on
+  Windows, 243 to 179 units of fuel on wasm.
+- **Aligned requests reuse freed blocks directly**, and a small one looks in
+  the size class its alignment rounds it to: 32 bytes aligned to 64 takes 71
+  to 39 instructions on Windows, 305 to 110 on wasm.
+- **arm64 macOS and iOS find the thread's heap without a call.** A pthread
+  key, checked at run time before it is used, sits in front of the
+  `thread_local!`; if the check fails, lookups work as before. Read from the
+  compiled code, not timed.
+- In a browser (node, five runs) a tight 2 KB allocate-and-free loop is now
+  1.06-1.16x as fast as dlmalloc; it was 0.55-0.83x.
+- Windows builds with `panic = "abort"`: one instruction fewer per `free`.
+- Dearer: blocks of 1 MiB and up cost 3 instructions more on Linux and 6 on
+  Windows; the median for 4 KiB aligned to 64 rises from 37 to 41 on Windows
+  (the mean falls); a minimal wasm module grows by 284 bytes gzipped.
+
 ### Fixed
 
 - **Windows: arena adoption no longer joins two OS reservations into one
@@ -20,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a_huge_buffer_loop_under_a_delay_never_purges_until_collected` (5 in 40
   local runs of the `ra_shared_light_heap` build, 0 in 80 with the fix).
   Adjacent blocks now get arenas of their own on Windows.
+- **A freed segment could miss its delayed purge.** With a positive
+  `purge_delay`, returning a segment armed the arena's deadline just before
+  the segment read as free. A purge pass on another thread that came due in
+  between took the deadline and skipped the segment as in use, so it stayed
+  resident until a later release armed the arena again; a forced `collect`
+  skipped it too. The deadline is now armed last.
 
 ## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-v2.7.0...rusty_alloc-v2.7.1) - 2026-12-10
 

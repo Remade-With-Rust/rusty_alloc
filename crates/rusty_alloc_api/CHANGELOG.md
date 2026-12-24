@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.7.1...rusty_alloc-api-v2.8.0) - 2026-12-24
+
+### Changed
+
+- Requires `rusty_alloc` 2.8.0: cheaper allocation of 1 KiB to 64 KiB blocks
+  on every target, and cheaper `realloc` and aligned requests on Windows and
+  wasm. See its changelog for the numbers and for what got dearer.
+
 ## [2.7.1](https://github.com/Remade-With-Rust/rusty_alloc/compare/rusty_alloc-api-v2.7.0...rusty_alloc-api-v2.7.1) - 2026-12-10
 
 ### Fixed

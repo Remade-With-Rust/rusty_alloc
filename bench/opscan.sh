@@ -17,6 +17,15 @@ RA="${RA_OVERRIDE_LIB:-$HOME/ra_target/release/librusty_alloc_override.so}"
 MI="${MI_ORACLE_LIB:-$root/oracle/out/linux/mi/libmimalloc.so}"
 BIN="$HOME/ra_opscan"
 
+# A library ld.so cannot load is IGNORED, with a message this script would
+# throw away, and the arm silently measures glibc (2026-12-23: a copied tree
+# had an empty libmimalloc.so, and "mimalloc" matched glibc to the digit).
+for lib in "$RA" "$MI"; do
+  if LD_PRELOAD="$lib" /bin/true 2>&1 | grep -q "cannot be preloaded"; then
+    echo "cannot preload: $lib" >&2; exit 1
+  fi
+done
+
 gcc -O2 -o "$BIN" "$root/bench/opscan.c" || exit 1
 
 # op:N  — N chosen so a callgrind run stays a few seconds.

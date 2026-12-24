@@ -1,0 +1,23 @@
+[package]
+name = "wasm-min"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rusty_alloc-api = { path = "../../crates/rusty_alloc_api", optional = true }
+
+[features]
+ra = ["dep:rusty_alloc-api"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

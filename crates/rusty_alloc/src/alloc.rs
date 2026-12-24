@@ -224,6 +224,21 @@ fn stat_realloc(in_place: bool) {
     }
 }
 
+/// The calling thread's id ([`init::thread_id`]) as an x86-64 memory operand,
+/// for a compare that needs no register.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+macro_rules! thread_id_operand {
+    () => {
+        "fs:0"
+    };
+}
+#[cfg(all(target_arch = "x86_64", windows, not(miri)))]
+macro_rules! thread_id_operand {
+    () => {
+        "gs:[0x30]"
+    };
+}
+
 /// Allocate `size` bytes (8-byte aligned; 16-multiple bins are 16-aligned).
 /// `malloc(0)` returns a valid unique pointer.
 ///
@@ -245,6 +260,12 @@ fn stat_realloc(in_place: bool) {
 pub fn malloc(size: usize) -> *mut u8 {
     malloc_impl::<true, true>(size)
 }
+
+/// WebAssembly has no argument registers: an argument is a local, in any
+/// position, so the two orders of each miss are one function there and the
+/// second symbol is only bytes in every visitor's download. The same goes for
+/// `realloc_move_out`'s two copies (`docs/opps.md`, "Off-Linux paths").
+const ONE_ORDER: bool = cfg!(target_arch = "wasm32");
 
 /// [`malloc`], with the miss's argument order chosen by the caller:
 /// `SIZE_FIRST` where `size` arrives in the first argument register (`malloc`
@@ -287,18 +308,156 @@ fn malloc_impl<const SIZE_FIRST: bool, const DRY: bool>(size: usize) -> *mut u8 
             // `realloc_live` 46.0 -> 50.0 Ir on EVERY call (lua +1,165,302
             // allocator Ir) to save 45 on 1,179 of them.
             if DRY {
-                return if SIZE_FIRST {
+                return if SIZE_FIRST && !ONE_ORDER {
                     malloc_dry(size, hb, p)
                 } else {
                     malloc_dry_hb_first(hb, size, p)
                 };
             }
         }
-        if SIZE_FIRST {
-            malloc_slow(size, hb)
+        // Every size past the table, and at the `!DRY` site the dry list too:
+        // ONE call there, and to a `#[cold]` symbol. Both halves are measured
+        // on `realloc_move_out` (vec_global, 10,000 steps, against the tree
+        // before `malloc_medium`): one cold call -36,824; two cold calls, the
+        // dry list going to `malloc_slow`, +43,922; one call not marked cold
+        // +114,994, because LLVM then keeps the copy length in a callee-saved
+        // register on every call instead of saving it around the miss.
+        if SIZE_FIRST && !ONE_ORDER {
+            malloc_medium(size, hb)
         } else {
-            malloc_slow_hb_first(hb, size)
+            malloc_medium_hb_first(hb, size)
         }
+    }
+}
+
+/// `malloc`'s other miss: a size past the direct table.
+///
+/// A medium size (up to [`crate::types::MEDIUM_OBJ_SIZE_MAX`]) has a queue
+/// like any other, one bin computation away, and its front page is served
+/// here exactly as [`malloc`] and [`malloc_dry`] serve a small one: pop, or
+/// swap `local_free` in and pop. It went through the generic path's frame,
+/// guard test and collect on every call (opscan `big`: 1.000 generic trips
+/// per operation).
+///
+/// Peeking at `free` ALONE from here is the refuted form (`big` +25.00, see
+/// [`malloc_slow_body`]): a tight alloc/free loop leaves the block on
+/// `local_free`, so that peek never hits. The swap is what makes it pay.
+///
+/// The miss goes on to [`crate::heap::Heap::malloc_medium_dry`] with the bin
+/// in hand rather than starting the generic path over: on a real program the
+/// miss is common (perl: 7,693 of 7,707 medium requests).
+///
+/// The sentinel needs no test: its queues are empty, so it falls through to
+/// [`malloc_slow`], which recognises it.
+///
+/// # Safety
+/// As [`malloc_slow`].
+#[cold]
+#[inline(never)]
+unsafe fn malloc_medium(size: usize, hb: *mut init::HeapBox) -> *mut u8 {
+    // SAFETY: forwarded contract.
+    unsafe {
+        match medium_hit::<false>(size, hb) {
+            Medium::Hit(b) => b,
+            Medium::Dry(bin) => malloc_medium_dry(size, hb, bin),
+            Medium::Other => malloc_slow(size, hb),
+        }
+    }
+}
+
+/// [`malloc_medium`] for a caller holding `size` in the SECOND argument
+/// register (see [`malloc_slow_hb_first`]).
+///
+/// # Safety
+/// As [`malloc_slow`].
+#[cold]
+#[inline(never)]
+unsafe fn malloc_medium_hb_first(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
+    // SAFETY: forwarded contract.
+    unsafe {
+        match medium_hit::<true>(size, hb) {
+            Medium::Hit(b) => b,
+            Medium::Dry(bin) => malloc_medium_dry(size, hb, bin),
+            Medium::Other => malloc_slow_hb_first(hb, size),
+        }
+    }
+}
+
+/// What [`medium_hit`] found.
+enum Medium {
+    /// A block.
+    Hit(*mut u8),
+    /// This bin has a front page and it had nothing ready.
+    Dry(usize),
+    /// Not a medium size, an empty queue, or a heap that receives
+    /// cross-thread frees (`Heap::saw_remote_free` says why those stay off
+    /// the queue front).
+    Other,
+}
+
+/// # Safety
+/// As [`malloc_slow`].
+#[inline(always)]
+unsafe fn medium_hit<const SMALL_TOO: bool>(size: usize, hb: *mut init::HeapBox) -> Medium {
+    // `SMALL_TOO`: a small size does arrive through the heap-first symbol, from
+    // the allocation inside a moving `realloc` (`malloc_impl`'s `DRY`), and
+    // both bounds are one compare. `malloc` itself has tested the lower one.
+    let out = if SMALL_TOO {
+        size.wrapping_sub(SMALL_SIZE_MAX + 1) >= crate::types::MEDIUM_OBJ_SIZE_MAX - SMALL_SIZE_MAX
+    } else {
+        // Told, not tested: `bins::bin` drops its small arm on it (-3 Ir).
+        // SAFETY: the size-first symbol is reached only from `malloc_impl`
+        // past its `size <= SMALL_SIZE_MAX` arm, which returns (`DRY`).
+        unsafe { core::hint::assert_unchecked(size > SMALL_SIZE_MAX) };
+        size > crate::types::MEDIUM_OBJ_SIZE_MAX
+    };
+    if out {
+        return Medium::Other;
+    }
+    // SAFETY: raw reads only until a block is in hand, as in `malloc_impl`:
+    // `hb` may be the sentinel, whose queues are permanently empty. A queue's
+    // front page is a live page of this thread's heap.
+    unsafe {
+        let h = (*hb).heap.get();
+        if (*h).saw_remote_free {
+            return Medium::Other;
+        }
+        let bin = crate::bins::bin(size);
+        let p = (*h).pages[bin].first;
+        if p.is_null() {
+            return Medium::Other;
+        }
+        let b = crate::page::page_pop(p);
+        if !b.is_null() {
+            #[cfg(debug_assertions)]
+            {
+                (*h).stats.allocs += 1;
+            }
+            return Medium::Hit(b);
+        }
+        match swap_trip(hb, p) {
+            Some(b) => Medium::Hit(b),
+            None => Medium::Dry(bin),
+        }
+    }
+}
+
+/// [`malloc_medium`]'s miss.
+///
+/// # Safety
+/// `hb` is this thread's real box, and `bin` is `size`'s bin.
+#[cold]
+#[inline(never)]
+unsafe fn malloc_medium_dry(size: usize, hb: *mut init::HeapBox, bin: usize) -> *mut u8 {
+    // SAFETY: a sentinel never reaches here (its queues are empty), so this
+    // is the thread's own live heap; `&mut Heap` is formed only once the
+    // deferred hook has been ruled out.
+    unsafe {
+        let h = (*hb).heap.get();
+        if (*h).deferred_due {
+            return malloc_slow_deferred(h, size);
+        }
+        (*h).malloc_medium_dry(size, bin).0
     }
 }
 
@@ -612,6 +771,9 @@ unsafe fn malloc_slow_body(size: usize, hb: *mut init::HeapBox) -> *mut u8 {
         // only where a workload leaves populated free lists behind
         // (`mixed`, and `rptest` through `Heap::malloc`). A fast path is worth
         // its cost only where the thing it looks for is actually there.
+        //
+        // The peek WITH the swap is a different answer, and landed:
+        // `malloc_medium`, which sizes past the table reach directly.
         //
         // The deferred-free hook check stays in TAIL position too: a due hook
         // jumps to the cold `malloc_slow_deferred`, which fires it and then
@@ -1035,28 +1197,59 @@ unsafe fn malloc_aligned_slow(
         // gates — a shared select +6.19 Ir/op, nested arms +2.50, a duplicated
         // `else if` +2.50. This placement leaves the hot entry byte-for-byte
         // unchanged and still catches the case one call earlier than before.
-        // SAFETY: raw reads on a non-sentinel box, as the hot entry does.
+        //
+        // Both sizes also get the SWAP (`malloc_dry`), which the hot entry's
+        // peek has no arm for: a dry `free` with the page's own frees on
+        // `local_free` went the whole generic way round, 120 instructions
+        // for a small aligned request against 26 for a plain one. And a small
+        // one looks at the class of its size ROUNDED UP to the alignment, whose
+        // blocks can be aligned at all: 32 bytes at 64 looked at a 32-byte
+        // page, failed, and searched for this one. It is the class
+        // `malloc_aligned_at_slow` picks, so no request changes page.
+        //
+        // The block's own address is what is tested, so a class whose blocks
+        // are not all aligned costs a miss, never a misaligned block.
+        // SAFETY: raw reads on a non-sentinel box, as the hot entry does; a
+        // queue's front page is live, and `direct` holds live pages or the
+        // immortal empty one.
         unsafe {
             let mask = align.wrapping_sub(1);
             if offset == 0
-                && size > SMALL_SIZE_MAX
                 && size <= crate::types::MEDIUM_OBJ_SIZE_MAX
                 && mask < crate::types::SEGMENT_SIZE / 2
                 && align & mask == 0
             {
                 let h = (*hb).heap.get();
-                let p = (*h).pages[crate::bins::bin(size)].first;
+                // A medium size keeps its own bin: rounding it cost the hit
+                // more than the requests it would save.
+                let p = if size > SMALL_SIZE_MAX {
+                    (*h).pages[crate::bins::bin(size)].first
+                } else {
+                    let asize = (size + mask) & !mask;
+                    if asize <= SMALL_SIZE_MAX {
+                        (*h).direct[crate::types::wsize_from_size(asize)]
+                    } else {
+                        ptr::null_mut()
+                    }
+                };
                 if !p.is_null() {
                     let b = (*p).free;
-                    if !b.is_null() && b.addr() & mask == 0 {
-                        let blk = crate::page::page_pop(p);
-                        if !blk.is_null() {
-                            #[cfg(debug_assertions)]
-                            {
-                                (*h).stats.allocs += 1;
+                    if !b.is_null() {
+                        if b.addr() & mask == 0 {
+                            let blk = crate::page::page_pop(p);
+                            if !blk.is_null() {
+                                #[cfg(debug_assertions)]
+                                {
+                                    (*h).stats.allocs += 1;
+                                }
+                                return blk;
                             }
-                            return blk;
                         }
+                    } else if (*p).local_free.addr() & mask == 0
+                        && !(*h).saw_remote_free
+                        && let Some(b) = swap_trip(hb, p)
+                    {
+                        return b;
                     }
                 }
             }
@@ -1612,9 +1805,15 @@ unsafe fn free_body<const OWNER_FIRST: bool, const KNOWN_PAGE: bool>(
             let owner = (*pg).owner_plain.load(Ordering::Relaxed);
             // `thread_id()` IS the fs base here, so the compare takes `fs:0`
             // as its memory operand (see `free_body_classic`).
-            #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+            // Windows keeps the same value at `gs:[0x30]`; an `asm!` goto cannot
+            // sit in an unwinding MSVC build's cleanup funclets, which this
+            // inlines into (see `free_local_plain`), so there it is a load.
+            #[cfg(any(
+                all(target_arch = "x86_64", target_os = "linux", not(miri)),
+                all(target_arch = "x86_64", windows, not(miri), panic = "abort")
+            ))]
             core::arch::asm!(
-                "cmp {owner}, fs:0",
+                concat!("cmp {owner}, ", thread_id_operand!()),
                 "jne {slow}",
                 owner = in(reg) owner,
                 slow = label {
@@ -1630,7 +1829,10 @@ unsafe fn free_body<const OWNER_FIRST: bool, const KNOWN_PAGE: bool>(
                 },
                 options(nostack, readonly),
             );
-            #[cfg(not(all(target_arch = "x86_64", target_os = "linux", not(miri))))]
+            #[cfg(not(any(
+                all(target_arch = "x86_64", target_os = "linux", not(miri)),
+                all(target_arch = "x86_64", windows, not(miri), panic = "abort")
+            )))]
             if owner != init::thread_id() {
                 return if KNOWN_PAGE {
                     free_slow_known(p, pg)
@@ -2218,11 +2420,13 @@ pub unsafe fn realloc_rust(
     unsafe { realloc_live_body(p, newsize) }
 }
 
-/// Whether [`realloc_live_body`] has its leaf: the targets where the local
-/// free is the one-compare form ([`free_body`]) and both of its cold exits
-/// can be `asm!` gotos, so nothing is live across a call.
-const LEAF_MOVE: bool =
-    crate::page::FAST_OWNER && cfg!(all(target_arch = "x86_64", target_os = "linux", not(miri)));
+/// Whether [`realloc_live_body`] has its leaf: every target whose local free
+/// is the one-compare form ([`free_body`]).
+///
+/// It was x86-64 Linux only, on the belief that the free's two cold exits had
+/// to be `asm!` gotos for nothing to be live across a call. They have to be
+/// TAIL CALLS, which plain Rust gives as well ([`free_moved`]).
+const LEAF_MOVE: bool = crate::page::FAST_OWNER || crate::ONE_THREAD;
 
 /// The body of [`realloc_live`] and [`realloc_rust`]: one body, two symbols,
 /// because the two callers hold `newsize` in different registers.
@@ -2325,7 +2529,11 @@ unsafe fn realloc_leaf<const BIG: bool>(
                 return free_moved(p, pg, np);
             }
         }
-        realloc_move_out::<BIG>(p, newsize, copy, pg)
+        if ONE_ORDER {
+            realloc_move_out::<true>(p, newsize, copy, pg)
+        } else {
+            realloc_move_out::<BIG>(p, newsize, copy, pg)
+        }
     }
 }
 
@@ -2343,8 +2551,9 @@ unsafe fn realloc_flagged(p: *mut u8, newsize: usize) -> *mut u8 {
 }
 
 /// The move [`realloc_live_body`] could not make as a leaf: allocate through
-/// the whole of `malloc`, copy, free. `BIG` says the copy is above 64 bytes,
-/// so it is `memcpy` without the ladder's question.
+/// the whole of `malloc`, copy, free. `BIG` says to copy with `memcpy` and not
+/// ask the ladder's question first: right for any length, chosen where most
+/// are above 64 bytes.
 ///
 /// # Safety
 /// As [`realloc_move_at`], with `pg == page_of(segment_of(p), p)`.
@@ -2381,7 +2590,7 @@ unsafe fn realloc_move_out<const BIG: bool>(
 /// `p` is a live block of ours, `pg == page_of(segment_of(p), p)` is a plain
 /// page (no slow-free flag need be assumed: a flagged page's owner word is
 /// 0 and takes the cold arm), and `np` is the value to return.
-#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows), not(miri)))]
 #[inline(always)]
 unsafe fn free_moved(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
     // SAFETY: per contract; the two `asm!` blocks are those of `free_body`
@@ -2389,7 +2598,7 @@ unsafe fn free_moved(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
     unsafe {
         let owner = (*pg).owner_plain.load(Ordering::Relaxed);
         core::arch::asm!(
-            "cmp {owner}, fs:0",
+            concat!("cmp {owner}, ", thread_id_operand!()),
             "jne {slow}",
             owner = in(reg) owner,
             slow = label {
@@ -2424,24 +2633,49 @@ unsafe fn free_moved(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
     }
 }
 
-/// [`free_moved`] where the leaf does not exist; never called
-/// ([`LEAF_MOVE`] is false), present so the one body compiles everywhere.
+/// [`free_moved`] in plain Rust, for the targets without the `asm!`: the same
+/// two tail calls, a load and three instructions dearer.
 ///
 /// # Safety
 /// As the other definition.
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux", not(miri))))]
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows), not(miri))))]
 #[inline(always)]
 unsafe fn free_moved(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
-    // SAFETY: forwarded contract.
-    unsafe { free_body::<true, true>(p, segment_of(p), pg) };
-    np
+    // SAFETY: per contract; `used` is owner-only, and the owner word just
+    // matched the calling thread.
+    unsafe {
+        // No owner word on a single-threaded build: the flags say "plain".
+        let plain = if crate::page::FAST_OWNER {
+            (*pg).owner_plain.load(Ordering::Relaxed) == init::thread_id()
+        } else {
+            (*pg).flags.load(Ordering::Relaxed) & pflags::SLOW_FREE == 0
+        };
+        if !plain {
+            return free_slow_ret(p, pg, np);
+        }
+        crate::page::page_link_local(pg, p.cast::<Block>());
+        #[cfg(debug_assertions)]
+        {
+            (*owner_heap(pg)).stats.frees += 1;
+        }
+        let used = (*pg).used.wrapping_sub(1);
+        (*pg).used = used;
+        if used.cast_signed() <= 0 {
+            // One test for "emptied, and its queue's only page: keep it warm"
+            // (see `free_local_plain`).
+            if (used as usize | (*pg).next.addr() | (*pg).prev.addr()) == 0 {
+                return np;
+            }
+            return retire_ret(pg, np);
+        }
+        np
+    }
 }
 
 /// [`free_moved`]'s cold arm: not a local free into a plain page.
 ///
 /// # Safety
 /// As [`free_slow_known`].
-#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
 #[cold]
 #[inline(never)]
 unsafe fn free_slow_ret(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
@@ -2460,7 +2694,6 @@ unsafe fn free_slow_ret(p: *mut u8, pg: *mut Page, np: *mut u8) -> *mut u8 {
 ///
 /// # Safety
 /// As [`retire_or_abort`].
-#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
 #[cold]
 #[inline(never)]
 unsafe fn retire_ret(pg: *mut Page, np: *mut u8) -> *mut u8 {
@@ -2583,6 +2816,12 @@ unsafe fn realloc_move_at(
     seg: *mut Segment,
     pg: *mut Page,
 ) -> *mut u8 {
+    if LEAF_MOVE {
+        // Reached from `realloc_flagged` only: the same three steps, already
+        // compiled once. Inlined here they were 600 bytes of a wasm module.
+        // SAFETY: forwarded contract.
+        return unsafe { realloc_move_out::<true>(p, newsize, copy, pg) };
+    }
     let np = malloc_impl::<false, false>(newsize);
     if np.is_null() {
         return ptr::null_mut();
@@ -2902,9 +3141,7 @@ pub unsafe fn heap_realloc(hb: *mut init::HeapBox, p: *mut u8, newsize: usize) -
 /// `bench/rust-globalalloc`'s `vec_heap`; `docs/opps.md`, "The `Allocator`
 /// route").
 ///
-/// The medium bin's queue-front peek that `Heap::malloc` makes is not here,
-/// as it is not in `malloc`: see the note in [`malloc_slow_body`] on what
-/// that peek costs a caller that frees into `local_free`.
+/// A medium size goes to [`malloc_medium`]'s twin, as in `malloc`.
 ///
 /// # Safety
 /// `hb` live and owned by the calling thread.
@@ -2947,7 +3184,8 @@ unsafe fn heap_malloc_impl<const DRY: bool>(hb: *mut init::HeapBox, size: usize)
                 return malloc_dry_hb_first(hb, size, p);
             }
         }
-        malloc_slow_hb_first(hb, size)
+        // As in `malloc_impl`: one call for both misses at the `!DRY` site.
+        malloc_medium_hb_first(hb, size)
     }
 }
 

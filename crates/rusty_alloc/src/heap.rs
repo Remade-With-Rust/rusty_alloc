@@ -785,44 +785,7 @@ impl Heap {
                 }
             }
         }
-        // Heartbeat: process cross-thread delayed frees at slow-path cadence
-        // (this is what un-parks full pages whose blocks died remotely), and
-        // mark the registered deferred-free hook (mi_register_deferred_free)
-        // DUE. It is not called here: `&mut self` is live, and a hook that
-        // allocates would re-enter this heap under it. `alloc` fires it at
-        // the next entry, before any `&mut Heap` exists (`deferred_due`).
-        // SAFETY: we are the owner thread.
-        unsafe { self.process_delayed() };
-        if crate::options::deferred_registered() {
-            self.deferred_due = true;
-        }
-        // Periodic collect (`mi_option_generic_collect`, default 10,000).
-        //
-        // Upstream runs an UNFORCED collect every N trips of this path. Ours
-        // declared the option and read it nowhere, so nothing ever collected on
-        // its own: a heap that had touched many size classes kept a page per
-        // class forever and could not give the slices back, even though a
-        // manual `collect` would have. P4d measured that on hardware — 512 B
-        // capacity decaying 168 -> 8 blocks and 22,533 of 50,000 churn
-        // allocations returning null with 61,440 bytes of the region free
-        // (docs/plans/small-metal.md §2.14).
-        //
-        // `reclaim = false`: this is a routine sweep of our own pages, not the
-        // orphan adoption a forced `mi_collect(true)` performs.
-        //
-        // One decrement whose wrap means "it was zero", rather than a test
-        // and then a decrement: the same schedule (N trips between sweeps,
-        // reset on the trip that finds zero), in a form that is a
-        // memory-destination `sub` and one branch on every generic trip
-        // instead of load, test, branch, decrement and store.
-        let left = self.generic_countdown.wrapping_sub(1);
-        self.generic_countdown = left;
-        if left == usize::MAX {
-            self.generic_countdown =
-                crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
-            // SAFETY: owner thread, and `collect_inner` allocates nothing.
-            unsafe { self.collect_inner(false, false) };
-        }
+        self.heartbeat();
         if size > MEDIUM_OBJ_SIZE_MAX {
             let r = if size <= LARGE_OBJ_SIZE_MAX {
                 self.large_alloc(size)
@@ -897,6 +860,95 @@ impl Heap {
             crate::page::page_owner_clear(p);
             page_set_flag(p, XFLAG_DELAYED);
             queue_push_front(full, p);
+        }
+    }
+
+    /// What every trip past the queue front owes the heap.
+    #[inline(always)]
+    fn heartbeat(&mut self) {
+        // Heartbeat: process cross-thread delayed frees at slow-path cadence
+        // (this is what un-parks full pages whose blocks died remotely), and
+        // mark the registered deferred-free hook (mi_register_deferred_free)
+        // DUE. It is not called here: `&mut self` is live, and a hook that
+        // allocates would re-enter this heap under it. `alloc` fires it at
+        // the next entry, before any `&mut Heap` exists (`deferred_due`).
+        // SAFETY: we are the owner thread.
+        unsafe { self.process_delayed() };
+        if crate::options::deferred_registered() {
+            self.deferred_due = true;
+        }
+        // Periodic collect (`mi_option_generic_collect`, default 10,000).
+        //
+        // Upstream runs an UNFORCED collect every N trips of this path. Ours
+        // declared the option and read it nowhere, so nothing ever collected on
+        // its own: a heap that had touched many size classes kept a page per
+        // class forever and could not give the slices back, even though a
+        // manual `collect` would have. P4d measured that on hardware — 512 B
+        // capacity decaying 168 -> 8 blocks and 22,533 of 50,000 churn
+        // allocations returning null with 61,440 bytes of the region free
+        // (docs/plans/small-metal.md §2.14).
+        //
+        // `reclaim = false`: this is a routine sweep of our own pages, not the
+        // orphan adoption a forced `mi_collect(true)` performs.
+        //
+        // One decrement whose wrap means "it was zero", rather than a test
+        // and then a decrement: the same schedule (N trips between sweeps,
+        // reset on the trip that finds zero), in a form that is a
+        // memory-destination `sub` and one branch on every generic trip
+        // instead of load, test, branch, decrement and store.
+        let left = self.generic_countdown.wrapping_sub(1);
+        self.generic_countdown = left;
+        if left == usize::MAX {
+            self.generic_countdown =
+                crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
+            // SAFETY: owner thread, and `collect_inner` allocates nothing.
+            unsafe { self.collect_inner(false, false) };
+        }
+    }
+
+    /// A medium request whose queue front had nothing ready
+    /// (`alloc::malloc_medium`): the generic path from that point on, with
+    /// the bin already known.
+    ///
+    /// Collect the front page, or grow it, or run the heartbeat and walk the
+    /// queue. It is [`Heap::malloc_generic`]'s medium arm followed by its
+    /// tail, minus what those two repeat between them: the bin, and a second
+    /// collect of the page the first has just emptied.
+    ///
+    /// # Safety
+    /// `bin` is `size`'s bin, and its queue is not empty.
+    #[inline]
+    pub(crate) unsafe fn malloc_medium_dry(&mut self, size: usize, bin: usize) -> (*mut u8, u8) {
+        // Sampling happens on the generic path.
+        if crate::GUARD_PAGES && self.guarded_rate != 0 {
+            return self.malloc_generic_once(size);
+        }
+        // The countdown has run out: `swap_trip` refuses until a heartbeat
+        // resets it, so run one NOW. The collect below would serve the block
+        // without it, the countdown would stay at zero, and every later
+        // medium request would miss the swap and come here.
+        if self.generic_countdown == 0 {
+            self.heartbeat();
+            return self.malloc_generic_once(size);
+        }
+        self.stats.generic += 1;
+        // SAFETY: per contract; owner thread, and queue members are live
+        // pages of this heap.
+        unsafe {
+            let p = (*self.queue_at(bin)).first;
+            if page_collect(p) {
+                self.saw_remote_free = true;
+            }
+            let b = page_pop(p);
+            if !b.is_null() {
+                self.stat_alloc();
+                return (b, u8::from((*p).free_is_zero));
+            }
+            if (*p).capacity < (*p).reserved {
+                return self.grow_front(bin, crate::types::SMALL_WSIZE_MAX + 1, p);
+            }
+            self.heartbeat();
+            self.malloc_generic_walk(bin)
         }
     }
 
@@ -977,7 +1029,9 @@ impl Heap {
         // lock on pages owned by this heap; raw pointers are used so no two
         // Rust references to the same Page coexist.
         unsafe {
-            let q: *mut PageQueue = &raw mut self.pages[bin];
+            // `queue_at` and its check: `malloc_medium_dry`'s bin arrives as an
+            // argument, which proves nothing about its range.
+            let q: *mut PageQueue = self.queue_at(bin);
             let mut p = (*q).first;
             // The front page, as the caller left it: dry and fully carved
             // means full, so it is parked without another look. The test is

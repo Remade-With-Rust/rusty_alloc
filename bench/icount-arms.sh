@@ -23,6 +23,15 @@ MI="${MI_ORACLE_LIB:-$root/oracle/out/linux/mi/libmimalloc.so}"
 # prints. Override with JE_LIB=; skipped cleanly if the library is absent.
 JE="${JE_LIB:-/usr/lib/x86_64-linux-gnu/libjemalloc.so.2}"
 
+# A library ld.so cannot load is IGNORED, with a message this script would
+# throw away, and the arm silently measures glibc (2026-12-23: a copied tree
+# had an empty libmimalloc.so, and "mimalloc" matched glibc to the digit).
+for lib in "$RA" "$MI"; do
+  if LD_PRELOAD="$lib" /bin/true 2>&1 | grep -q "cannot be preloaded"; then
+    echo "cannot preload: $lib" >&2; exit 1
+  fi
+done
+
 # Whole-program instructions for one arm. Also records, in ALLOC_IR, how many
 # of those instructions were the allocator's OWN — because a whole-program ratio
 # understates the allocator by exactly the fraction of the program that is not

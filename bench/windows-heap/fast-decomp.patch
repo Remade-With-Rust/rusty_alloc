@@ -1,0 +1,35 @@
+diff --git a/crates/fd-cli/Cargo.toml b/crates/fd-cli/Cargo.toml
+index df44b54..6773fb1 100644
+--- a/crates/fd-cli/Cargo.toml
++++ b/crates/fd-cli/Cargo.toml
+@@ -22,10 +22,14 @@ default = ["msvc-signatures"]
+ # The shipped signature files derived from Microsoft's runtime code (crates/fd-libid): build
+ # with `--no-default-features` to leave them out.
+ msvc-signatures = ["fd-pipeline/msvc-signatures"]
++# Local A/B only: the Rust global allocator is rusty_alloc instead of the
++# Windows heap. The system-allocator binary is this crate without the feature.
++rusty-alloc = ["dep:rusty_alloc-api"]
+ 
+ [dependencies]
+ fd-pipeline = { workspace = true, default-features = false }
+ regex-lite.workspace = true
++rusty_alloc-api = { version = "2.6.0", optional = true }
+ 
+ [dev-dependencies]
+ fd-testkit.workspace = true
+diff --git a/crates/fd-cli/src/main.rs b/crates/fd-cli/src/main.rs
+index 7d1e555..0ae0755 100644
+--- a/crates/fd-cli/src/main.rs
++++ b/crates/fd-cli/src/main.rs
+@@ -15,6 +15,11 @@ use fd_pipeline::{
+     RunOptions, RunStats, SelectError, Selector, Session, Sink, State, TextOptions, Va, VerifyOptions,
+ };
+ 
++/// Local measurement build. Every Rust allocation goes through rusty_alloc.
++#[cfg(feature = "rusty-alloc")]
++#[global_allocator]
++static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
++
+ /// The command ran and found problems (internal errors, verification failures).
+ const EXIT_FAILURES: u8 = 1;
+ /// Bad usage or an input that cannot be processed.

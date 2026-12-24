@@ -1003,6 +1003,93 @@ requires 2 or 3, x86-64 Linux, no debug assertions, default features and no
 the same work is 50,365,808), `vec_heap` 50,257,789 -> 49,687,662 (**-28.5,
 -1.13 %**). Nothing else moved.
 
+## Off-Linux paths and medium sizes, 2026-12-23
+
+Found by counting what falls through every "applies to" list: the tuning of
+the last rounds was gated to x86-64 Linux, and the per-op benches cycle one
+block. Instruments: callgrind on Linux; the CPU's single-step trap around one
+operation on Windows; wasmtime fuel on wasm (it charges a `memory.copy` by the
+byte). macOS arm64 was read from the emitted assembly, not run.
+
+**1. Medium sizes (1 KiB to 64 KiB) made a full generic trip each.**
+`malloc`'s "past the table" exit now goes to `malloc_medium`: the bin, the
+queue front, and the pop-or-swap a small size gets. The peek WITHOUT the swap
+stays refuted (`big` +25.00). Its miss continues at `Heap::malloc_medium_dry`
+with the bin in hand. That miss must run the heartbeat when the countdown is
+at zero: the first version served the block without it, `swap_trip` then
+refused for good, and the gain was gone after 10,000 trips
+(`tests/medium.rs`).
+
+**2. The moving `realloc`'s leaf, everywhere.** It was gated to where the
+free's cold exits could be `asm!` gotos. They only have to be tail calls.
+
+**3. `free`'s owner compare takes `gs:[0x30]` as an operand** on Windows
+builds that abort on panic (-1 per free); an unwinding build cannot have it.
+
+**4. Apple arm64 finds its heap without a call** (`init::heap_tls`): a checked
+pthread key in front of the `thread_local!`. `malloc` 23 instructions plus
+`tlv_get_addr` and a frame -> 22, no call, no frame.
+
+**5. Aligned requests swap too**, and a small one looks at the class of its
+rounded size first.
+
+One operation, median (fuel for wasm):
+
+| | Windows | wasm |
+|---|---:|---:|
+| alloc, 1 KiB to 64 KiB | 57 -> 34 | 128 -> 78 |
+| free, plain page | 14 -> 13 | 49 -> 49 |
+| realloc in place | 41 -> 29 | 59 -> 56 |
+| realloc 32 -> 64 | 78 -> 60 | 157 -> 136 |
+| realloc 100 -> 200 | 110 -> 70 | 243 -> 179 |
+| alloc 32 at 64 | 71 -> 39 | 305 -> 110 |
+| alloc 1 KiB at 64, mean | 47.5 -> 25.2 | 157 -> 109 |
+| alloc 4 KiB at 64, median / mean | **37 -> 41** / 43.9 -> 41.9 | **95 -> 102** / 157 -> 109 |
+| alloc 1 MiB | **64 -> 70** | not taken |
+
+Linux, callgrind, outputs identical:
+
+| | prev | new | delta |
+|---|---:|---:|---:|
+| opscan big / large | 89.00 / 89.00 | 71.01 / 71.00 | -17.99 / -18.00 |
+| opscan mixed | 85.81 | 73.55 | -12.26 |
+| opscan aligned | 79.94 | 72.50 | -7.44 |
+| opscan huge (2 MiB) | 138.00 | 141.00 | **+3.00** |
+| opscan realloc | 190.79 | 191.42 | **+0.63** |
+| thread life | 8,544 | 8,561 | **+16** |
+| perl | 20,645,454 | 20,528,015 | -117,439 |
+| sqlite | 1,952,064 | 1,945,392 | -6,672 |
+| python | 138,065 | 133,778 | -4,287 |
+| lua | 19,870,190 | 19,873,583 | **+3,393** |
+| overaligned | 605,491 | 570,668 | -34,823 |
+| vec_global / vec_heap | 25,189,385 / 24,850,508 | 25,152,561 / 24,817,681 | -36,824 / -32,827 |
+
+| giant (above 32 MiB) | 1,168.04 | 1,171.04 | **+3.00** |
+| calloc_big (4 KiB) | 4,229.00 | 4,231.00 | **+1.99** |
+
+**Bytes on wasm.** The first build of this put 1,596 gzipped bytes on the
+full-API module and failed `tools/wasm-size.sh`. Two causes, neither of them
+the new paths: the flagged-page `realloc` had the whole allocate-copy-free
+sequence inlined although `realloc_move_out` is that sequence, and every
+miss exists in two argument orders, which only a machine with argument
+registers can want (`ONE_ORDER`). Shared, it is +1,188 (22,239 -> 23,427) and
+a minimal module +284 (4,737 -> 5,021 added over dlmalloc,
+`bench/wasm-min`; 2,994 in 2.0.2, a growth no published number showed). Same counts on Windows and Linux; a
+medium allocation on wasm went from 76 to 78.
+
+**The medium miss must be `#[cold]`, and `realloc_move_out` must call only
+one.** vec_global: one cold call -36,824, two cold calls +43,922, one call not
+marked cold +114,994.
+
+**The full-page bounce, counted and left.** A free into a parked full page
+un-parks it and the next allocation of that size parks it again. With 300
+blocks of 4 KiB replaced at random that was the typical operation (Windows:
+202 to allocate, 96 to free, against 57 and 15). The programs here hardly do
+it: 656 pages parked in 101,435 allocations (gcc), 507 in 248,201 (jq), 398 in
+480,627 (lua), 687 in 608,411 (perl), 218 in 66,352 (sqlite), none in the
+seven Rust workloads. No server was measured. The cheaper miss took a bounced
+allocation from 202 to 170 on the way past.
+
 ## Banked
 
 ### 8. Collect-loop double `block_next` — LANDED 2026-08-20

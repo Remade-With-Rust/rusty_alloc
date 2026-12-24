@@ -7,7 +7,7 @@ and below jemalloc across the board (lua 0.83×, perl 0.89×, sqlite 0.98×),
 while detecting double frees that upstream silently accepts and carrying no
 data race on its free path.
 
-**Current release: `2.7.0`.** The API is stable and follows semver. See the
+**Current release: `2.8.0`.** The API is stable and follows semver. See the
 [`rusty_alloc`](https://crates.io/crates/rusty_alloc) crate page for the
 performance evidence and its scope (instruction counts, not wall-clock).
 

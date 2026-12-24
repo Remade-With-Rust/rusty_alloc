@@ -29,5 +29,5 @@ Interleaving cancels anything slower than one repeat; a 7 % effect became
 resolvable, and both orders then agreed on sign and magnitude.
 
 **Repeat before believing a row.** Between-process variance is ±25 %, so a 10 %
-effect is not resolvable here. Only churn (~5x) and 2048 B (~0.7x) survive
-repeats; the other two straddle 1.0 and are reported as ranges.
+effect is not resolvable here. In 2.8.0 churn (~7x) and 32 B (~1.6x)
+survive repeats and 2048 B is 1.06-1.16x; the mixed batch straddles 1.0.
