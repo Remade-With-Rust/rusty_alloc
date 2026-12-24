@@ -1,7 +1,7 @@
-   201  crates/rusty_alloc/src/alloc.rs
+   211  crates/rusty_alloc/src/alloc.rs
     34  crates/rusty_alloc/src/arena.rs
-    88  crates/rusty_alloc/src/heap.rs
-    49  crates/rusty_alloc/src/init.rs
+    90  crates/rusty_alloc/src/heap.rs
+    56  crates/rusty_alloc/src/init.rs
      2  crates/rusty_alloc/src/lib.rs
     20  crates/rusty_alloc/src/options.rs
     16  crates/rusty_alloc/src/os.rs

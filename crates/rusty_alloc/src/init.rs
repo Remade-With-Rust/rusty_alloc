@@ -366,10 +366,153 @@ mod heap_tls {
     }
 }
 
+/// Apple arm64: a pthread key of our own in front of the `thread_local!`.
+///
+/// A Mach-O thread-local is reached by CALLING a function through its
+/// descriptor (`tlv_get_addr`), so every `malloc` paid the call and the frame
+/// a call needs. Thread-specific data is an array at the thread pointer
+/// `free` already reads (`thread_id`), and a key is an index into it: Apple's
+/// `pthread_getspecific` is this same load.
+///
+/// The key is one the system gave us, never a constant. A fixed "unused" slot
+/// is what mimalloc uses here, and it has had to move.
+///
+/// The slot is a CACHE. [`HEAP_PTR`] stays the truth, and a null slot asks it.
+/// That covers a thread that has no heap, a process out of keys, and thread
+/// exit, where the system nulls the slot before our own exit hook need have
+/// run: read as "no heap yet", that would give a dying thread a second one.
+///
+/// The array's layout is not a documented contract, so it is CHECKED once: a
+/// value stored through `pthread_setspecific` must come back from the direct
+/// read, or the key is never published and every call takes the old path.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_vendor = "apple",
+    feature = "std",
+    not(miri)
+))]
+mod heap_tls {
+    use super::HeapBox;
+    use crate::prim::TlsSlot;
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    ra_thread_local! {
+        /// This thread's heap, or the sentinel. See the module doc.
+        static HEAP_PTR: Cell<*mut HeapBox> = const { Cell::new(super::empty_heap_box_ptr()) };
+    }
+
+    /// The published key, 0 until there is one. (Key 0 is the system's own.)
+    static KEY: AtomicUsize = AtomicUsize::new(0);
+
+    /// The calling thread's value for `key`, by a direct load.
+    ///
+    /// # Safety
+    /// `key` came from `pthread_key_create`.
+    #[inline(always)]
+    unsafe fn direct(key: usize) -> *mut HeapBox {
+        let base = core::ptr::with_exposed_provenance::<*mut HeapBox>(super::thread_id());
+        // SAFETY: the thread pointer is the base of this thread's own array
+        // of thread-specific values, and a live key indexes it.
+        unsafe { base.add(key).read_volatile() }
+    }
+
+    /// This thread's heap, or the sentinel when the slot cannot say: for
+    /// `heap_box_fast`, whose callers send a sentinel's miss to
+    /// `ensure_heap`, which asks [`get`]. No call, so `malloc` needs no frame.
+    #[inline(always)]
+    pub fn peek() -> *mut HeapBox {
+        let key = KEY.load(Ordering::Relaxed);
+        if key != 0 {
+            // SAFETY: only a created and checked key is published.
+            let hb = unsafe { direct(key) };
+            if !hb.is_null() {
+                return hb;
+            }
+        }
+        super::empty_heap_box_ptr()
+    }
+
+    #[inline]
+    pub fn get() -> *mut HeapBox {
+        let hb = peek();
+        if hb == super::empty_heap_box_ptr() {
+            truth()
+        } else {
+            hb
+        }
+    }
+
+    /// The slot was null, or there is no key: ask [`HEAP_PTR`], and fill the
+    /// slot from it (a thread that set its heap while another was still
+    /// creating the key has an empty one).
+    #[cold]
+    #[inline(never)]
+    fn truth() -> *mut HeapBox {
+        let hb = HEAP_PTR.with(|c| c.get());
+        if hb != super::empty_heap_box_ptr() {
+            cache(hb);
+        }
+        hb
+    }
+
+    fn cache(hb: *mut HeapBox) {
+        let key = KEY.load(Ordering::Relaxed);
+        if key != 0 {
+            // SAFETY: a published key is live for the life of the process.
+            unsafe { TlsSlot::from_raw(key) }.set(hb.cast());
+        }
+    }
+
+    pub fn set(hb: *mut HeapBox) {
+        HEAP_PTR.with(|c| c.set(hb));
+        create_key();
+        cache(hb);
+    }
+
+    fn create_key() {
+        static TRIED: AtomicBool = AtomicBool::new(false);
+        if TRIED.load(Ordering::Relaxed) || TRIED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // No destructor: `done_slot` is the exit hook.
+        let Some(slot) = TlsSlot::new(None) else {
+            return;
+        };
+        let key = slot.into_raw();
+        // SAFETY: just created.
+        let slot = unsafe { TlsSlot::from_raw(key) };
+        let probe = super::empty_heap_box_ptr();
+        slot.set(probe.cast());
+        // SAFETY: as above; the read is inside this thread's own array for
+        // any key the system hands out.
+        let seen = unsafe { direct(key) };
+        slot.set(core::ptr::null_mut());
+        // SAFETY: as above.
+        if key != 0 && seen == probe && unsafe { direct(key) }.is_null() {
+            KEY.store(key, Ordering::Relaxed);
+        }
+    }
+
+    /// The direct read is in use on this machine, not the fallback.
+    #[cfg(test)]
+    pub fn key_published() -> bool {
+        KEY.load(Ordering::Relaxed) != 0
+    }
+}
+
 /// Every other target keeps the `thread_local!`: Windows TLS is an index into
 /// a per-thread array (no `__tls_get_addr` to remove), and miri models the
 /// macro but not a hand-rolled TLS symbol.
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux", not(miri))))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_os = "linux", not(miri)),
+    all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        feature = "std",
+        not(miri)
+    )
+)))]
 mod heap_tls {
     use super::HeapBox;
     use core::cell::Cell;
@@ -611,6 +754,19 @@ pub fn heap_box() -> *mut HeapBox {
 /// [`ensure_heap`] before mutating anything.
 #[inline]
 pub fn heap_box_fast() -> *mut HeapBox {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        feature = "std",
+        not(miri)
+    ))]
+    return heap_tls::peek();
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        feature = "std",
+        not(miri)
+    )))]
     heap_tls::get()
 }
 
@@ -619,7 +775,10 @@ pub fn heap_box_fast() -> *mut HeapBox {
 #[inline]
 pub fn ensure_heap(hb: *mut HeapBox) -> *mut HeapBox {
     if hb == empty_heap_box_ptr() {
-        init_thread_heap()
+        // Not straight to `init_thread_heap`: on Apple arm64 the fast read's
+        // sentinel can mean "ask properly" (`heap_tls`), and a thread that
+        // has a heap must not be given a second.
+        heap_box()
     } else {
         hb
     }
@@ -1621,4 +1780,42 @@ pub fn abandoned_pop() -> *mut Segment {
     }
     abandoned_unlock();
     seg
+}
+
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_vendor = "apple",
+    feature = "std",
+    not(miri)
+))]
+mod apple_tls_tests {
+    use super::{empty_heap_box_ptr, heap_box, heap_tls};
+
+    /// If this fails the allocator still works, on the slow path: the thread
+    /// array's layout is not what `heap_tls` expects on this system.
+    #[test]
+    fn the_direct_read_is_live_and_per_thread() {
+        let mine = heap_box();
+        assert!(heap_tls::key_published(), "fell back to thread_local!");
+        assert_eq!(heap_tls::get(), mine);
+        let theirs = std::thread::spawn(|| {
+            assert_eq!(
+                heap_tls::get(),
+                empty_heap_box_ptr(),
+                "a new thread has no heap"
+            );
+            let hb = heap_box();
+            assert_eq!(heap_tls::get(), hb);
+            hb.addr()
+        })
+        .join()
+        .unwrap();
+        assert_ne!(theirs, mine.addr());
+        assert_eq!(
+            heap_tls::get(),
+            mine,
+            "another thread's exit left ours alone"
+        );
+    }
 }
